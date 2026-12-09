@@ -28,7 +28,7 @@ import java.io.File
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(qualifiers = "w393dp-h851dp-xxhdpi")
+@Config(sdk = [34], qualifiers = "w393dp-h851dp-xxhdpi")
 class VoiceRecorderUiTest {
     private fun buttons(v: View): List<Button> = when (v) {
         is Button -> listOf(v)
