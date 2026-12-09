@@ -48,6 +48,16 @@ class Lexicon(val lang: String) {
     val byFirst: Map<Char, IntList> get() = firstLists
     val byLongFirst: Map<Char, IntList> get() = longFirstLists
     val byLongFirstLast: Map<Char, Map<Char, IntList>> get() = longFirstLastLists
+    /**
+     * 1.6.0: words added or boosted after the bulk load (modern words, slang, words the user taught).
+     * They sit at the end of the frequency-ranked arrays, so the frequent-head pass never reached them
+     * and «промпт» or a freshly learned word was only found when nothing else matched.
+     */
+    private val extraFirstLists = HashMap<Char, IntList>()
+    private val inExtra = HashSet<Int>()
+    val byFirstExtra: Map<Char, IntList> get() = extraFirstLists
+    private var sealed = false
+    private fun markExtra(i: Int) { if (sealed && inExtra.add(i)) extraFirstLists.getOrPut(charAt(i, 0)) { IntList() }.add(i) }
 
     private fun code(c: Char): Int = if (c.code < fast.size) fast[c.code] else slow[c] ?: 0
     private fun codeOrAdd(c: Char): Int {
@@ -98,7 +108,7 @@ class Lexicon(val lang: String) {
         val value = ln(1.0 + count).toFloat()
         val existing = find(word)
         if (existing >= 0) {
-            if (value > lf[existing]) lf[existing] = value
+            if (value > lf[existing]) { lf[existing] = value; markExtra(existing) }
             maxLog = max(maxLog, value)
         } else {
             add(word, count)
@@ -122,10 +132,11 @@ class Lexicon(val lang: String) {
             longFirstLastLists.getOrPut(word[0]) { HashMap() }
                 .getOrPut(lastLetter) { IntList() }.add(i)
         }
+        markExtra(i)
     }
 
     /** release slack after bulk loading */
-    fun trim() { buf = buf.copyOf(bufLen); off = off.copyOf(size + 1); lf = lf.copyOf(size + 1)
+    fun trim() { sealed = true; buf = buf.copyOf(bufLen); off = off.copyOf(size + 1); lf = lf.copyOf(size + 1)
         firstLists.values.forEach { it.a = it.a.copyOf(it.n) }
         longFirstLists.values.forEach { it.a = it.a.copyOf(it.n) }
         longFirstLastLists.values.forEach { byLast ->
@@ -364,7 +375,7 @@ class GlideDecoder(val keys: List<GKey>) {
      */
     private fun scan(
         g: Ctx, lex: Lexicon, langPenalty: Double, st: State, tight: Boolean,
-        from: Int, to: Int, longWordsOnly: Boolean = false
+        from: Int, to: Int, longWordsOnly: Boolean = false, extraOnly: Boolean = false
     ) {
         val p = P
         val lsize = lex.size
@@ -405,7 +416,7 @@ class GlideDecoder(val keys: List<GKey>) {
                 }
             }
         } else {
-            for ((first, fl) in lex.byFirst) {
+            for ((first, fl) in (if (extraOnly) lex.byFirstExtra else lex.byFirst)) {
                 val firstKey = idx(first, cross)
                 if (firstKey < 0) continue
                 val startD = g.startDist[firstKey]
@@ -613,6 +624,11 @@ class GlideDecoder(val keys: List<GKey>) {
                 if (st.stop) break
                 synchronized(lex) { scan(g, lex, langPenalty, st, true, 0, head) }
             }
+            // Stage 1a: words added after loading (modern words, learned words) compete with the frequent head
+            for ((lex, langPenalty) in lexicons) {
+                if (st.stop) break
+                if (lex.byFirstExtra.isNotEmpty()) synchronized(lex) { scan(g, lex, langPenalty, st, true, 0, Int.MAX_VALUE, extraOnly = true) }
+            }
             // Stage 1b always probes long forms, even when common words look plausible.
             for ((lex, langPenalty) in lexicons) {
                 if (st.stop) break
@@ -728,7 +744,7 @@ class GlideDecoder(val keys: List<GKey>) {
         }
     }
 
-    /** tunable weights (tuned on the synthetic benchmark, see GlideBenchTest / tools) */
+    /** tunable weights; 1.6.0: re-tuned by coordinate search on 1750 synthetic gestures (two noise models, RU+EN, context from held-out Tatoeba sentences) */
     class Params {
         /** tight start/end gate (key widths); words slightly outside still compete with a penalty */
         @JvmField var radius = 1.65f
@@ -745,20 +761,20 @@ class GlideDecoder(val keys: List<GKey>) {
         @JvmField var missMax = 1.8
         @JvmField var locMax = 1.85
         @JvmField var skipW = 0.02
-        @JvmField var devOk = 0.15f
-        @JvmField var locW = 1.85
-        @JvmField var alignW = 0.58
-        @JvmField var devW = 3.6
-        @JvmField var startW = 0.8
+        @JvmField var devOk = 0.107f
+        @JvmField var locW = 2.16
+        @JvmField var alignW = 1.14
+        @JvmField var devW = 10.16
+        @JvmField var startW = 1.34
         @JvmField var endW = 1.85
-        @JvmField var missW = 1.1
-        @JvmField var lenW = 0.35
+        @JvmField var missW = 0.56
+        @JvmField var lenW = 0.25
         @JvmField var freqW = 2.5
         /** SHARK2 shape channel: path and template compared after subtracting centroids */
-        @JvmField var shapeW = 1.2
+        @JvmField var shapeW = 0.86
         @JvmField var startSoftW = 0.85
         @JvmField var endSoftW = 1.05
-        @JvmField var dwellBoost = 0.55
+        @JvmField var dwellBoost = 0.39
         /** 1.5.9: penalty for rare (and long) words, and extra weight of the path-length mismatch for them */
         @JvmField var rareW = 1.0
         @JvmField var rareLenW = 1.5
@@ -777,6 +793,8 @@ class GlideDecoder(val keys: List<GKey>) {
         @JvmField var P = Params()
         /** weight of base context LM: modest, geometry dominates */
         const val CTX_W = 0.6
+        /** 1.6.0: weight of the base trigram LM (two previous words) */
+        const val CTX_TRI_W = 0.5
         const val CROSS_PENALTY = 0.45
         private const val LONG_WORD_RARE_PENALTY_SCALE = 0.35
         private const val MIN_PATH_PROGRESS_FRACTION = 0.55f
