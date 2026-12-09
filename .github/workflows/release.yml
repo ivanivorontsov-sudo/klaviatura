@@ -1,7 +1,8 @@
 name: release
 on:
   push:
-    branches: ['v*']
+    # only release branches like v1.6.0 (not feature branches that merely start with "v")
+    branches: ['v[0-9]*']
     tags: ['v*']
   pull_request:
     branches: [main]
