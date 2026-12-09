@@ -12,3 +12,9 @@ HTML/CSS, Bash, Lua, Dart, R (language keywords and API names; not a third-party
 Russian keywords of the «Понятный» language are taken from the official grammar in
 https://github.com/ivanivorontsov-sudo/ponyatny (src/yadro.js: RESERVED, CONTEXT, BUILTINS,
 TYPES, ALIASES, STMT_WORDS_NEW, WORD_FORMS, CLASS_MODS).
+
+1.6.0: ru_bigrams.tsv / en_bigrams.tsv = Leipzig news bigrams (CC BY) merged with bigram counts from Tatoeba
+sentences (https://tatoeba.org, CC BY 2.0 FR); ru_trigrams.tsv / en_trigrams.tsv = Tatoeba trigrams
+(tools/build_ngrams.py; every 20th sentence held out for evaluation; n-grams with the stock names Tom/Mary skipped).
+ru_modern.tsv / en_modern.tsv: hand-written list of modern IT / AI / internet words with generated inflections
+(tools/glide_modern.py), no third-party data.

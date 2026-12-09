@@ -62,7 +62,11 @@ object GlideEngine : GlideLearning {
     private fun loadLm(lang: String) {
         val ctx = appContext ?: return
         try { lms[lang] = ctx.assets.open("glide/${lang}_bigrams.tsv").bufferedReader().useLines { BigramLM.parse(it) } } catch (e: Exception) { }
+        // 1.6.0: base trigrams («я не» → «знаю»), keyed by "w1 w2"
+        try { tris[lang] = ctx.assets.open("glide/${lang}_trigrams.tsv").bufferedReader().useLines { BigramLM.parse(it) } } catch (e: Exception) { }
     }
+    val tris = java.util.concurrent.ConcurrentHashMap<String, BigramLM>()
+    private fun lmLang(word: String) = if (word.any { it in '\u0400'..'\u04FF' }) "ru" else "en"
 
     private val HELP_FORMS = setOf("помощь", "помощи", "помощью", "помощей", "помощам", "помощами", "помощах")
     private val CURATED_NEXT_WORDS = mapOf(
@@ -119,9 +123,10 @@ object GlideEngine : GlideLearning {
             .sortedByDescending { it.value }
             .map { it.key.substringAfterLast('\t') }
         val user = bigrams.entries.filter { it.key.startsWith("$p\t") }.sortedByDescending { it.value }.map { it.key.substringAfter('\t') }
-        val lmLanguage = if (p.any { it in '\u0400'..'\u04FF' }) "ru" else "en"
-        val base = lms[lmLanguage]?.next(p, n).orEmpty()
-        return filterByContextScript(p, curated + tri + user + base)
+        val lmLanguage = lmLang(p)
+        val baseTri = if (p2 == null) emptyList() else tris[lmLanguage]?.next("$p2 $p", n).orEmpty()
+        val base = lms[lmLanguage]?.next(p, n + 2).orEmpty()
+        return filterByContextScript(p, curated + tri + user.take(2) + baseTri + user.drop(2) + base)
             .filter { !isForgotten(it) && !isUkraineRelatedPrediction(it) && !isUnwantedHelpUkrainePair(p, it) }
             .distinct().take(n)
     }
@@ -161,6 +166,8 @@ object GlideEngine : GlideLearning {
                     }
                 }
             }
+            // 1.6.0: modern IT / AI / internet words with all their forms (вайбкодинг, промпт, нейросеть, дипсик ...)
+            if (lang == "ru" || lang == "en") addAll(lex, ctx, "glide/${lang}_modern.tsv")
             if (lang == "en") {
                 ctx.assets.open("glide/en_extra.tsv").bufferedReader().useLines { lines ->
                     lines.forEach { line ->
@@ -174,6 +181,15 @@ object GlideEngine : GlideLearning {
             lexicons[lang] = lex
             lex
         } catch (e: Throwable) { null }
+    }
+
+    private fun addAll(lex: Lexicon, ctx: Context, asset: String) = runCatching {
+        ctx.assets.open(asset).bufferedReader().useLines { lines ->
+            lines.forEach { line ->
+                val tab = line.indexOf('\t')
+                if (tab > 0) lex.addOrBoost(line.substring(0, tab), line.substring(tab + 1).trim().toLongOrNull() ?: 1L)
+            }
+        }
     }
 
     /** never blocks the input thread: returns null and loads in background if not ready */
@@ -408,7 +424,8 @@ object GlideEngine : GlideLearning {
             val tri = if (p2 == null) 0.0 else
                 trigrams["$p2\t$p\t$w"]?.let { 0.45 * ln(1.0 + it) } ?: 0.0
             (bigrams["$p\t$w"]?.let { 0.35 * ln(1.0 + it) } ?: 0.0) +
-                tri + GlideDecoder.CTX_W * (lms[if (p.any { it in '\u0400'..'\u04FF' }) "ru" else "en"]?.score(p, w) ?: 0.0)
+                tri + GlideDecoder.CTX_W * (lms[lmLang(p)]?.score(p, w) ?: 0.0) +
+                (if (p2 == null) 0.0 else GlideDecoder.CTX_TRI_W * (tris[lmLang(p)]?.score("$p2 $p", w) ?: 0.0))
         }
     override fun isForgotten(word: String) = forgotten.contains(word) || ru.klaviatura.text.Profanity.blocks(word)
 
@@ -425,7 +442,8 @@ object GlideEngine : GlideLearning {
         if (previousPrevious != null && previous != null)
             trigrams.merge("$previousPrevious\t$previous\t$word", 1, Int::plus)
         // new words become swipeable in the matching script
-        lexicons[learnLang(word)]?.let { if (!it.contains(word)) synchronized(it) { it.add(word, 1) } }
+        val uses = unigrams[word] ?: 1
+        lexicons[learnLang(word)]?.let { synchronized(it) { it.addOrBoost(word, learnedCount(uses)) } }
         // adapt to the user's gesture style: average offset of start/end points to the chosen word's keys
         val dec = lastDecoder
         if (dec != null && lastCandidates.any { it.word == word }) {
@@ -481,8 +499,8 @@ object GlideEngine : GlideLearning {
                 "f" -> if (p.size >= 2) forgotten.add(p[1])
             }
         }
-        unigrams.keys.forEach { w ->
-            lexicons[learnLang(w)]?.let { if (!it.contains(w)) synchronized(it) { it.add(w, 1) } }
+        unigrams.forEach { (w, c) ->
+            lexicons[learnLang(w)]?.let { synchronized(it) { it.addOrBoost(w, learnedCount(c)) } }
         }
         save()
     }
@@ -490,4 +508,11 @@ object GlideEngine : GlideLearning {
     private fun load() { file()?.takeIf { it.isFile }?.let { import(it.readText(), true) } }
 
     val learnedWordCount get() = unigrams.size
+
+    /**
+     * 1.6.0: lexicon frequency of a word the user has committed [uses] times. A new word (e.g. «вайбкодинг»
+     * picked once from the literal guess) starts like a mid-frequency word instead of the rarest form,
+     * so the next swipe already finds it; every further use raises it, capped below the top common words.
+     */
+    internal fun learnedCount(uses: Int): Long = (400L * uses.coerceAtLeast(1)).coerceAtMost(40_000L)
 }
