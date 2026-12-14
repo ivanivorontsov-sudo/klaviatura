@@ -224,8 +224,8 @@ object VoiceText {
     fun dehyphenNumbers(t: String) = t.replace(Regex("(\\p{L}+)-(\\p{L}+)")) { m ->
         if (m.groupValues[1] in NUM && m.groupValues[2] in NUM) "${m.groupValues[1]} ${m.groupValues[2]}" else m.value }
 
-    /** keeps only words in the script of the language, collapses repetitions, applies spoken punctuation */
-    fun format(raw: String, lang: String, commands: Boolean): String {
+    /** keeps only words in the script of the language, collapses repetitions, applies spoken punctuation and context fixes */
+    fun format(raw: String, lang: String, commands: Boolean, knowledge: VoiceContext.Knowledge = VoiceContext.engineKnowledge()): String {
         val cyr = lang in setOf("ru", "uk", "be", "bg", "sr")
         var words = raw.trim().split(Regex("\\s+")).filter { w ->
             w.isNotEmpty() && (VoiceGlossary.isRecognizedTermToken(w) || w.all { ch -> !ch.isLetter() || (if (cyr) ch in '\u0400'..'\u04FF' else ch !in '\u0400'..'\u04FF') })
@@ -238,6 +238,10 @@ object VoiceText {
         words = VoiceGlossary.normalize(words)
         words = words.map { ru.klaviatura.text.Yo.fix(ru.klaviatura.text.Profanity.mask(it)) }
         if (commands) words = punctuate(words, lang)
+        // After punctuation, so «точка» is already a period and is not "corrected" into a word.
+        // A word that does not fit its neighbor is replaced; a spaced clitic is joined.
+        words = VoiceContext.revise(words, lang, knowledge)
+        words = words.map { ru.klaviatura.text.Yo.fix(ru.klaviatura.text.Profanity.mask(it)) }
         words = capitalize(words)
         return words.joinToString(" ").replace(Regex(" ([,.!?:;])"), "$1").replace(" \n ", "\n").trim()
     }

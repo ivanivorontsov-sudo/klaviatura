@@ -427,6 +427,25 @@ object GlideEngine : GlideLearning {
                 tri + GlideDecoder.CTX_W * (lms[lmLang(p)]?.score(p, w) ?: 0.0) +
                 (if (p2 == null) 0.0 else GlideDecoder.CTX_TRI_W * (tris[lmLang(p)]?.score("$p2 $p", w) ?: 0.0))
         }
+
+    /** Lexicon + bigram evidence for voice corrections. Inactive until the dictionaries have loaded. */
+    fun voiceKnowledge(): ru.klaviatura.voice.VoiceContext.Knowledge = object : ru.klaviatura.voice.VoiceContext.Knowledge {
+        override fun active(): Boolean = lexicons.containsKey("ru") || lexicons.containsKey("en")
+        override fun known(word: String): Boolean {
+            val raw = word.lowercase(Locale.ROOT)
+            val folded = raw.replace('ё', 'е')
+            val lang = if (folded.any { it in '\u0400'..'\u04FF' }) "ru" else "en"
+            val lex = lexicons[lang] ?: return false
+            synchronized(lex) { return lex.contains(raw) || lex.contains(folded) }
+        }
+        override fun association(left: String?, right: String): Double {
+            if (left.isNullOrBlank()) return 0.0
+            val l = left.lowercase(Locale.ROOT).replace('ё', 'е')
+            val r = right.lowercase(Locale.ROOT).replace('ё', 'е')
+            val lang = if (l.any { it in '\u0400'..'\u04FF' } || r.any { it in '\u0400'..'\u04FF' }) "ru" else "en"
+            return lms[lang]?.score(l, r) ?: 0.0
+        }
+    }
     override fun isForgotten(word: String) = forgotten.contains(word) || ru.klaviatura.text.Profanity.blocks(word)
 
     /** called for every committed word (typed, swiped or picked from suggestions) */

@@ -767,16 +767,56 @@ public class LatinIME extends InputMethodService implements
                                 before = snapshot.substring(0, snapshot.length() - composingText.length());
                         }
                     }
-                    String t = ru.klaviatura.voice.VoiceText.INSTANCE.afterCommittedPrefix(text, frozenPrefix);
+                    String spoken = ru.klaviatura.voice.VoiceText.INSTANCE.afterCommittedPrefix(text, frozenPrefix);
+                    String committedForFix = "";
+                    int look = (composing && !composingText.isEmpty() ? composingText.length() : 0) + 64;
+                    CharSequence lookSnap = ic.getTextBeforeCursor(look, 0);
+                    if (lookSnap != null) {
+                        String snapshot = lookSnap.toString();
+                        if (composing && !composingText.isEmpty() && snapshot.endsWith(composingText))
+                            committedForFix = snapshot.substring(0, snapshot.length() - composingText.length());
+                        else if (!composing || composingText.isEmpty())
+                            committedForFix = snapshot;
+                    }
+                    ru.klaviatura.voice.VoiceContext.PreviousFix fix = null;
+                    String phrase = spoken;
+                    if (!committedForFix.isEmpty() && !spoken.isEmpty()) {
+                        fix = ru.klaviatura.voice.VoiceContext.INSTANCE.previousWordFix(committedForFix, spoken);
+                        if (fix != null) phrase = fix.getPhrase();
+                    }
                     boolean sentenceStart = before == null || before.length() == 0 || before.toString().trim().isEmpty()
                             || before.toString().trim().matches(".*[.!?]$");
-                    if (sentenceStart && !t.isEmpty() && Character.isLetter(t.charAt(0)))
-                        t = Character.toUpperCase(t.charAt(0)) + t.substring(1);
-                    boolean needsSpace = before != null && before.length() > 0
+                    if (sentenceStart && !phrase.isEmpty() && Character.isLetter(phrase.charAt(0)))
+                        phrase = Character.toUpperCase(phrase.charAt(0)) + phrase.substring(1);
+                    String fallback = spoken;
+                    if (fix != null && sentenceStart && !fallback.isEmpty() && Character.isLetter(fallback.charAt(0)))
+                        fallback = Character.toUpperCase(fallback.charAt(0)) + fallback.substring(1);
+                    else if (fix == null)
+                        fallback = phrase;
+                    boolean phraseSpace = !phrase.isEmpty() && Character.isLetterOrDigit(phrase.charAt(0))
+                            && (fix != null || (before != null && before.length() > 0
+                            && !Character.isWhitespace(before.charAt(before.length() - 1))));
+                    boolean fallbackSpace = before != null && before.length() > 0
                             && !Character.isWhitespace(before.charAt(before.length() - 1))
-                            && !t.isEmpty() && Character.isLetterOrDigit(t.charAt(0));
-                    String replacement = (needsSpace ? " " : "") + t;
-                    if (composing) {
+                            && !fallback.isEmpty() && Character.isLetterOrDigit(fallback.charAt(0));
+                    String fixInserted = (phraseSpace ? " " : "") + phrase;
+                    String replacement = (fallbackSpace ? " " : "") + fallback;
+                    boolean appliedFix = false;
+                    if (fix != null) {
+                        int covered = fix.getFrom().length() + (composing ? composingText.length() : 0);
+                        int end = expectedVoiceSelEnd;
+                        int start = end - covered;
+                        CharSequence tail = ic.getTextBeforeCursor(covered, 0);
+                        String expect = fix.getFrom() + (composing ? composingText : "");
+                        if (start >= 0 && tail != null && expect.contentEquals(tail) && ic.setSelection(start, end)) {
+                            ic.commitText(fix.getTo() + fixInserted, 1);
+                            if (composing) ic.finishComposingText();
+                            appliedFix = true;
+                            composing = false;
+                            composingText = "";
+                        }
+                    }
+                    if (!appliedFix && composing) {
                         if (replacement.isEmpty()) {
                             // No final characters to insert: simply retain and finish the partial.
                             // Do not leave the interim phrase selected in the editor.
@@ -809,7 +849,7 @@ public class LatinIME extends InputMethodService implements
                         }
                         composing = false;
                         composingText = "";
-                    } else if (!replacement.isEmpty()) {
+                    } else if (!appliedFix && !replacement.isEmpty()) {
                         ic.commitText(replacement, 1);
                     }
                 } finally {
