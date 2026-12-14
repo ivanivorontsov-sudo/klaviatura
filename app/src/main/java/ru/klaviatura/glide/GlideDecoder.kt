@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Own open-source gesture (glide) decoder, SHARK2-style template matching.
+// Gesture decoder following SHARK2 (Kristensson & Zhai, UIST 2004; Kristensson 2007).
+// Each word is scored twice: once against the sharp key-center trace, and once
+// against a motor trace whose corners are pulled toward the chord, because a
+// finger cuts corners instead of visiting every center (the same effect as one
+// Chaikin step, which Gboard's spatial model expects). The motor channel uses
+// SHARK2's scale-free proportional shape, so a smaller fast swipe is not punished
+// for its size. Heading agreement (1 - cos, the Fleksy/Gboard transition term)
+// applies only when that motor trace is the better fit. The cheaper channel wins,
+// so a careful center-trace keeps the original score. Language context stays a
+// tie-break, not a veto.
 package ru.klaviatura.glide
 
 import kotlin.math.abs
@@ -327,6 +336,12 @@ class GlideDecoder(val keys: List<GKey>) {
     }
     private val dtwA = DoubleArray(N); private val dtwB = DoubleArray(N)
     private val seqBuf = IntArray(64)
+    /** pulled key skeleton, resampled into the SHARK2 template (no per-word allocation) */
+    private val skx = FloatArray(160)
+    private val sky = FloatArray(160)
+    /** second template: the same word with corners pulled toward the chord */
+    private val mx = FloatArray(N)
+    private val my = FloatArray(N)
     /** diagnostics of the last decode: scan stopped at the time budget / was cancelled as stale */
     @Volatile var lastTruncated = false; private set
     @Volatile var lastAborted = false; private set
@@ -664,8 +679,9 @@ class GlideDecoder(val keys: List<GKey>) {
 
     /**
      * geometric cost of a word's key sequence against the path (all in key units):
-     * shape (uniformly resampled point distance), ordered key alignment (each key in order must be hit by some part of
-     * the path, DTW-like), deviation of the path from the word's polyline, start / end distance, missed keys, length.
+     * SHARK2 shape (scale- and translation-invariant proportional match), absolute location
+     * against the corner-cut motor template, ordered key alignment, deviation from the
+     * skeleton, start / end, missed keys, length, and heading agreement.
      */
     private fun score(seq: IntArray, m: Int, px: FloatArray, py: FloatArray, pathLen: Float, qx: FloatArray, qy: FloatArray, miss: Double,
                       limit: Double = Double.MAX_VALUE, rare: Double = 0.0): Double? {
@@ -682,12 +698,18 @@ class GlideDecoder(val keys: List<GKey>) {
         // every remaining term is >= 0: stop early when this already cannot make the list
         var partial = p.startW * start + p.endW * end + p.missW * miss + lenTerm
         if (partial > limit) return null
-        // template resampled to N points
-        templateInto(seq, m, tLen, qx, qy)
-        var loc = 0.0
-        for (i in 0 until N) loc += dist(px[i], py[i], qx[i], qy[i])
-        loc /= N
+        // Sharp skeleton (center-to-center) and a motor template whose corners are pulled
+        // toward the chord. A careful trace matches the skeleton; a fast swipe matches
+        // the motor template. The cheaper of the two is kept, so center-tracing does not
+        // pay for a corner model it did not use (SHARK2 location + shape, Kristensson 2007).
+        templateInto(seq, m, qx, qy, 0f)
+        templateInto(seq, m, mx, my, CORNER_PULL)
+        val locSharp = meanDist(px, py, qx, qy)
+        val locMotor = meanDist(px, py, mx, my)
+        val loc = min(locSharp, locMotor)
         if (loc > p.locMax) return null
+        // Optimistic location cost: the final channel pays at least this, so a hopeless
+        // word is dropped before the alignment loop.
         partial += p.locW * loc
         if (partial > limit) return null
         // ordered alignment: key j is matched to path point a_j, a non-decreasing, a_1 near the start, a_m near the end
@@ -719,29 +741,135 @@ class GlideDecoder(val keys: List<GKey>) {
         dev /= N
         partial += p.devW * dev
         if (partial > limit) return null
-        // shape channel (translation-invariant): compare centroid-centered paths
-        var pcx = 0f; var pcy = 0f; var qcx = 0f; var qcy = 0f
-        for (i in 0 until N) { pcx += px[i]; pcy += py[i]; qcx += qx[i]; qcy += qy[i] }
-        val inv = 1f / N
-        pcx *= inv; pcy *= inv; qcx *= inv; qcy *= inv
-        var shape = 0.0
-        for (i in 0 until N) shape += dist(px[i] - pcx, py[i] - pcy, qx[i] - qcx, qy[i] - qcy)
-        shape /= N
-        return partial + p.shapeW * shape
+        // Sharp channel keeps the tuned centroid shape. The motor channel uses SHARK2's
+        // scale-free proportional shape, so a smaller corner-cut trace is not punished
+        // for its size. Heading (1 - cos) is the Fleksy/Gboard transition term and only
+        // applies when the motor template is the one that actually fits.
+        val shapeSharp = centroidShape(px, py, qx, qy)
+        val shapeMotor = proportionalShape(px, py, mx, my)
+        val sharpCost = p.locW * locSharp + p.shapeW * shapeSharp
+        val motorCost = p.locW * locMotor + p.shapeW * shapeMotor + p.angleW * heading(px, py, mx, my)
+        // partial already contains locW * min(loc); swap in the winning channel.
+        return partial + min(sharpCost, motorCost) - p.locW * loc
     }
 
-    private fun templateInto(seq: IntArray, m: Int, tLen: Float, ox: FloatArray, oy: FloatArray) {
-        if (m == 1 || tLen == 0f) { ox.fill(kux[seq[0]]); oy.fill(kuy[seq[0]]); return }
-        val step = tLen / (N - 1)
-        var seg = 1; var segStart = 0f
-        var segLen = dist(kux[seq[0]], kuy[seq[0]], kux[seq[1]], kuy[seq[1]])
-        for (i in 0 until N) {
-            val t = i * step
-            while (seg < m - 1 && t > segStart + segLen) { segStart += segLen; seg++; segLen = dist(kux[seq[seg - 1]], kuy[seq[seg - 1]], kux[seq[seg]], kuy[seq[seg]]) }
-            val f = if (segLen > 0f) ((t - segStart) / segLen).coerceIn(0f, 1f) else 0f
-            val ax = kux[seq[seg - 1]]; val ay = kuy[seq[seg - 1]]
-            ox[i] = ax + (kux[seq[seg]] - ax) * f; oy[i] = ay + (kuy[seq[seg]] - ay) * f
+    private fun meanDist(px: FloatArray, py: FloatArray, qx: FloatArray, qy: FloatArray): Double {
+        var loc = 0.0
+        for (i in 0 until N) loc += dist(px[i], py[i], qx[i], qy[i])
+        return loc / N
+    }
+
+    private fun centroidShape(px: FloatArray, py: FloatArray, qx: FloatArray, qy: FloatArray): Double {
+        var pcx = 0.0; var pcy = 0.0; var qcx = 0.0; var qcy = 0.0
+        for (i in 0 until N) { pcx += px[i]; pcy += py[i]; qcx += qx[i]; qcy += qy[i] }
+        val inv = 1.0 / N
+        pcx *= inv; pcy *= inv; qcx *= inv; qcy *= inv
+        var shape = 0.0
+        for (i in 0 until N) shape += dist((px[i] - pcx).toFloat(), (py[i] - pcy).toFloat(), (qx[i] - qcx).toFloat(), (qy[i] - qcy).toFloat())
+        return shape * inv
+    }
+
+    /** Mean (1 - cos) of path heading versus template heading. 0 when they turn together. */
+    private fun heading(px: FloatArray, py: FloatArray, qx: FloatArray, qy: FloatArray): Double {
+        var acc = 0.0
+        var n = 0
+        for (i in 1 until N - 1) {
+            val pdx = px[i + 1] - px[i - 1]; val pdy = py[i + 1] - py[i - 1]
+            val qdx = qx[i + 1] - qx[i - 1]; val qdy = qy[i + 1] - qy[i - 1]
+            val pl = sqrt(pdx * pdx + pdy * pdy); val ql = sqrt(qdx * qdx + qdy * qdy)
+            if (pl < 1e-3f || ql < 1e-3f) continue
+            val cos = ((pdx * qdx + pdy * qdy) / (pl * ql)).coerceIn(-1f, 1f)
+            acc += 1.0 - cos
+            n++
         }
+        return if (n == 0) 0.0 else acc / n
+    }
+
+    /**
+     * Mean distance after SHARK2 normalization. When both patterns share a bounding-box
+     * size this equals the centroid-centered distance in key units.
+     */
+    private fun proportionalShape(px: FloatArray, py: FloatArray, qx: FloatArray, qy: FloatArray): Double {
+        var pMinX = px[0]; var pMaxX = px[0]; var pMinY = py[0]; var pMaxY = py[0]
+        var qMinX = qx[0]; var qMaxX = qx[0]; var qMinY = qy[0]; var qMaxY = qy[0]
+        for (i in 1 until N) {
+            if (px[i] < pMinX) pMinX = px[i]; if (px[i] > pMaxX) pMaxX = px[i]
+            if (py[i] < pMinY) pMinY = py[i]; if (py[i] > pMaxY) pMaxY = py[i]
+            if (qx[i] < qMinX) qMinX = qx[i]; if (qx[i] > qMaxX) qMaxX = qx[i]
+            if (qy[i] < qMinY) qMinY = qy[i]; if (qy[i] > qMaxY) qMaxY = qy[i]
+        }
+        val sp = max(pMaxX - pMinX, pMaxY - pMinY).coerceAtLeast(1e-3f)
+        val sq = max(qMaxX - qMinX, qMaxY - qMinY).coerceAtLeast(1e-3f)
+        var pcx = 0.0; var pcy = 0.0; var qcx = 0.0; var qcy = 0.0
+        for (i in 0 until N) {
+            pcx += px[i] / sp; pcy += py[i] / sp
+            qcx += qx[i] / sq; qcy += qy[i] / sq
+        }
+        val inv = 1.0 / N
+        pcx *= inv; pcy *= inv; qcx *= inv; qcy *= inv
+        var shape = 0.0
+        for (i in 0 until N) {
+            val dx = (px[i] / sp - pcx) - (qx[i] / sq - qcx)
+            val dy = (py[i] / sp - pcy) - (qy[i] / sq - qcy)
+            shape += sqrt(dx * dx + dy * dy)
+        }
+        return shape * inv * sq
+    }
+
+    /** turn sharper than about 37 degrees: the vertex a fast swipe rounds off */
+    private fun isCutCorner(a: Int, b: Int, c: Int): Boolean {
+        val ax = kux[b] - kux[a]; val ay = kuy[b] - kuy[a]
+        val bx = kux[c] - kux[b]; val by = kuy[c] - kuy[b]
+        val la = ax * ax + ay * ay; val lb = bx * bx + by * by
+        if (la < 1e-4f || lb < 1e-4f) return false
+        val cos = (ax * bx + ay * by) / sqrt(la * lb)
+        return cos < 0.80f
+    }
+
+    private fun templateInto(seq: IntArray, m: Int, ox: FloatArray, oy: FloatArray, pull: Float) {
+        if (m <= 1) { ox.fill(kux[seq[0]]); oy.fill(kuy[seq[0]]); return }
+        var n = 0
+        fun push(x: Float, y: Float) {
+            if (n > 0 && dist(skx[n - 1], sky[n - 1], x, y) < 1e-4f) return
+            if (n >= skx.size) return
+            skx[n] = x; sky[n] = y; n++
+        }
+        push(kux[seq[0]], kuy[seq[0]])
+        for (j in 1 until m - 1) {
+            val cx = kux[seq[j]]; val cy = kuy[seq[j]]
+            // Doubled letters are a dwell, not a corner. Straight letters stay on the skeleton.
+            if (pull <= 0f || seq[j] == seq[j - 1] || seq[j] == seq[j + 1] || !isCutCorner(seq[j - 1], seq[j], seq[j + 1])) {
+                push(cx, cy)
+                continue
+            }
+            val midX = (kux[seq[j - 1]] + kux[seq[j + 1]]) * 0.5f
+            val midY = (kuy[seq[j - 1]] + kuy[seq[j + 1]]) * 0.5f
+            push(cx + pull * (midX - cx), cy + pull * (midY - cy))
+        }
+        push(kux[seq[m - 1]], kuy[seq[m - 1]])
+        resampleInto(skx, sky, n, ox, oy)
+    }
+
+    private fun resampleInto(x: FloatArray, y: FloatArray, nPts: Int, ox: FloatArray, oy: FloatArray) {
+        if (nPts <= 1) { ox.fill(x[0]); oy.fill(y[0]); return }
+        var total = 0f
+        for (i in 1 until nPts) total += dist(x[i - 1], y[i - 1], x[i], y[i])
+        if (total == 0f) { ox.fill(x[0]); oy.fill(y[0]); return }
+        val step = total / (N - 1)
+        ox[0] = x[0]; oy[0] = y[0]
+        var idx = 1
+        var acc = 0f
+        var cx = x[0]; var cy = y[0]; var i = 1
+        while (i < nPts && idx < N) {
+            val d = dist(cx, cy, x[i], y[i])
+            if (acc + d >= step && d > 0f) {
+                val t = (step - acc) / d
+                val nx = cx + t * (x[i] - cx); val ny = cy + t * (y[i] - cy)
+                ox[idx] = nx; oy[idx] = ny; idx++
+                cx = nx; cy = ny; acc = 0f
+            } else { acc += d; cx = x[i]; cy = y[i]; i++ }
+        }
+        while (idx < N) { ox[idx] = x[nPts - 1]; oy[idx] = y[nPts - 1]; idx++ }
     }
 
     /** tunable weights; 1.6.0: re-tuned by coordinate search on 1750 synthetic gestures (two noise models, RU+EN, context from held-out Tatoeba sentences) */
@@ -770,8 +898,10 @@ class GlideDecoder(val keys: List<GKey>) {
         @JvmField var missW = 0.56
         @JvmField var lenW = 0.25
         @JvmField var freqW = 2.5
-        /** SHARK2 shape channel: path and template compared after subtracting centroids */
+        /** SHARK2 shape channel, in key units after scale normalization */
         @JvmField var shapeW = 0.86
+        /** Heading agreement, applied only when the corner-cut template wins. */
+        @JvmField var angleW = 0.16
         @JvmField var startSoftW = 0.85
         @JvmField var endSoftW = 1.05
         @JvmField var dwellBoost = 0.39
@@ -798,6 +928,8 @@ class GlideDecoder(val keys: List<GKey>) {
         const val CROSS_PENALTY = 0.45
         private const val LONG_WORD_RARE_PENALTY_SCALE = 0.35
         private const val MIN_PATH_PROGRESS_FRACTION = 0.55f
+        /** how far an interior corner of the motor template moves toward the chord */
+        private const val CORNER_PULL = 0.28f
 
         fun segDist(x: Float, y: Float, ax: Float, ay: Float, bx: Float, by: Float): Float {
             val vx = bx - ax; val vy = by - ay; val l2 = vx * vx + vy * vy

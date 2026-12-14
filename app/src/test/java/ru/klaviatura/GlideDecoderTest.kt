@@ -214,6 +214,37 @@ class GlideDecoderTest {
         assertEquals(0, GlideDecoder(jcuken).decode(x, y, x.size, listOf(ru to 0.0)).size)
     }
 
+    @Test fun fastCornerCutStillPrefersTheWord() {
+        for (word in listOf("сегодня", "привет", "спасибо", "хорошо")) {
+            val letters = word.replace('ё', 'е')
+            val pts = pullCorners(wordPoints(jcuken, letters), 0.28f)
+            assertTop(letters, decode(jcuken, pts, listOf(ru to 0.0)), top = 3)
+        }
+    }
+
+    @Test fun smallerGestureStillMatchesByShape() {
+        val word = "привет"
+        val pts = wordPoints(jcuken, word)
+        val cx = pts.map { it.first }.average().toFloat()
+        val cy = pts.map { it.second }.average().toFloat()
+        val shrunk = pts.map { (x, y) -> cx + (x - cx) * 0.78f to cy + (y - cy) * 0.78f }
+        assertTop(word, decode(jcuken, shrunk, listOf(ru to 0.0)), top = 3)
+    }
+
+    private fun pullCorners(pts: List<Pair<Float, Float>>, pull: Float): List<Pair<Float, Float>> {
+        if (pts.size < 3) return pts
+        val out = ArrayList<Pair<Float, Float>>()
+        out.add(pts.first())
+        for (i in 1 until pts.size - 1) {
+            val a = pts[i - 1]; val b = pts[i]; val c = pts[i + 1]
+            val mx = (a.first + c.first) / 2f
+            val my = (a.second + c.second) / 2f
+            out.add(b.first + (mx - b.first) * pull to b.second + (my - b.second) * pull)
+        }
+        out.add(pts.last())
+        return out
+    }
+
     @Test fun nextWordPredictionsStayInThePreviousWordsScript() {
         assertEquals(
             listOf("мир", "друг"),
