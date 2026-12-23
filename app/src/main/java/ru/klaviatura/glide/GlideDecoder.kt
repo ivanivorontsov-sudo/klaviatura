@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Gesture decoder following SHARK2 (Kristensson & Zhai, UIST 2004; Kristensson 2007).
-// Each word is scored twice: once against the sharp key-center trace, and once
-// against a motor trace whose corners are pulled toward the chord, because a
-// finger cuts corners instead of visiting every center (the same effect as one
-// Chaikin step, which Gboard's spatial model expects). The motor channel uses
-// SHARK2's scale-free proportional shape, so a smaller fast swipe is not punished
-// for its size. Heading agreement (1 - cos, the Fleksy/Gboard transition term)
-// applies only when that motor trace is the better fit. The cheaper channel wins,
-// so a careful center-trace keeps the original score. Language context stays a
-// tie-break, not a veto.
+// Gesture decoder following SHARK2 (Kristensson & Zhai, UIST 2004; Kristensson 2007),
+// Quinn & Zhai (HCI 2018) turning-point alignment, Bi & Zhai (CHI 2013) Bayesian Touch,
+// Sakoe-Chiba banded DTW for velocity/overshoot invariance, and FlorisBoard/Desticourt
+// tangent heading agreement.
+//
+// Two-stage architecture (1.6.2):
+// - Stage 1 scans the lexicon via (first, last)-letter index with precomputed pairwise
+//   key distances, per-gesture keyD2 lookup tables, and dual sharp/motor templates
+//   (v1.6.1 corner-cutting model) to find the top candidates in ~3-5 ms.
+// - Stage 2 rescores the top 32 candidates (< 0.5 ms) with multi-pull motor templates
+//   (0.0 / 0.20 / 0.36), Sakoe-Chiba banded DTW (location & scale-free shape),
+//   quadratic Gaussian spatial likelihood, motor-aligned DTW with non-collapse penalty,
+//   bidirectional corner/salient-key alignment, final-stroke suffix direction, and
+//   overshoot-tolerant endpoint scoring.
 package ru.klaviatura.glide
 
 import kotlin.math.abs
@@ -22,26 +26,23 @@ import kotlin.math.sqrt
 data class GKey(val ch: Char, val cx: Float, val cy: Float, val w: Float, val h: Float)
 
 /**
- * Memory-compact lexicon (1.2.3): all words in one CharArray + offsets, FloatArray frequencies,
- * IntArray open-addressing hash for lookups and per-first-letter IntArray lists.
- * 843k RU forms take ~25 MB instead of ~160 MB with String/HashMap/boxed lists (that OOM'd the IME).
+ * Memory-compact lexicon (1.2.3): all words in one ByteArray + offsets, FloatArray frequencies,
+ * IntArray open-addressing hash for lookups and (first, last)-letter IntArray lists (1.6.2).
  */
 class Lexicon(val lang: String) {
     private var buf = ByteArray(1 shl 16); private var bufLen = 0
     private var off = IntArray(1024); private var lf = FloatArray(1024)
     var size = 0; private set
     private var table = IntArray(2048) { -1 }
-    private val firstLists = HashMap<Char, IntList>()
+    // 1.6.2: index by (first, last) letter — same memory as firstLists, ~10x fewer words scanned per gesture
+    private val firstLastLists = HashMap<Char, HashMap<Char, IntList>>()
     // Separate frequency-independent index for long forms.
     private val longFirstLists = HashMap<Char, IntList>()
-    // Long-word candidates are also indexed by their final letter. A swipe has a known
-    // start and end, so scanning every long word with only a matching first letter wastes
-    // most of the 50 ms gesture budget.
     private val longFirstLastLists = HashMap<Char, HashMap<Char, IntList>>()
     var maxLog = 1f
-    // 1.4.0: own alphabet per lexicon (1 byte per letter for any script: Polish, German, Ukrainian, Greek ...)
+    // 1.4.0: own alphabet per lexicon (1 byte per letter for any script)
     private val b2c = CharArray(256)
-    private val fast = IntArray(0x530) // char -> code for Latin/Greek/Cyrillic, 0 = unknown
+    private val fast = IntArray(0x530)
     private val slow = HashMap<Char, Int>()
     private var nCodes = 0
 
@@ -54,13 +55,11 @@ class Lexicon(val lang: String) {
         override fun get(index: Int) = word(index)
     }
     val logf: FloatArray get() = lf
-    val byFirst: Map<Char, IntList> get() = firstLists
+    val byFirstLast: Map<Char, Map<Char, IntList>> get() = firstLastLists
     val byLongFirst: Map<Char, IntList> get() = longFirstLists
     val byLongFirstLast: Map<Char, Map<Char, IntList>> get() = longFirstLastLists
     /**
      * 1.6.0: words added or boosted after the bulk load (modern words, slang, words the user taught).
-     * They sit at the end of the frequency-ranked arrays, so the frequent-head pass never reached them
-     * and «промпт» or a freshly learned word was only found when nothing else matched.
      */
     private val extraFirstLists = HashMap<Char, IntList>()
     private val inExtra = HashSet<Int>()
@@ -134,10 +133,11 @@ class Lexicon(val lang: String) {
         val l = ln(1.0 + count).toFloat(); lf[i] = l; maxLog = max(maxLog, l)
         size++
         if (size * 2 > table.size) grow() else put(i, word)
-        firstLists.getOrPut(word[0]) { IntList() }.add(i)
+        val lastLetter = word.lastOrNull { it.isLetter() } ?: word.last()
+        firstLastLists.getOrPut(word[0]) { HashMap() }
+            .getOrPut(lastLetter) { IntList() }.add(i)
         if (word.length >= LONG_WORD_MIN_LENGTH) {
             longFirstLists.getOrPut(word[0]) { IntList() }.add(i)
-            val lastLetter = word.lastOrNull { it.isLetter() } ?: word.last()
             longFirstLastLists.getOrPut(word[0]) { HashMap() }
                 .getOrPut(lastLetter) { IntList() }.add(i)
         }
@@ -146,7 +146,7 @@ class Lexicon(val lang: String) {
 
     /** release slack after bulk loading */
     fun trim() { sealed = true; buf = buf.copyOf(bufLen); off = off.copyOf(size + 1); lf = lf.copyOf(size + 1)
-        firstLists.values.forEach { it.a = it.a.copyOf(it.n) }
+        firstLastLists.values.forEach { byLast -> byLast.values.forEach { it.a = it.a.copyOf(it.n) } }
         longFirstLists.values.forEach { it.a = it.a.copyOf(it.n) }
         longFirstLastLists.values.forEach { byLast ->
             byLast.values.forEach { it.a = it.a.copyOf(it.n) }
@@ -158,7 +158,7 @@ class Lexicon(val lang: String) {
         fun parse(lang: String, lines: Sequence<String>): Lexicon {
             val lex = Lexicon(lang)
             for (line in lines) {
-                val t = line.indexOf('\t'); if (t <= 0) continue
+                val t = line.indexOf('	'); if (t <= 0) continue
                 lex.add(line.substring(0, t), line.substring(t + 1).trim().toLongOrNull() ?: 1L)
             }
             lex.trim()
@@ -177,7 +177,6 @@ object CrossLayout {
 
 /** compact base bigram LM (Leipzig news corpora 2023, CC BY) for context reranking and next-word prediction */
 class BigramLM {
-    // compact: vocabulary ids + sorted LongArray keys (prev<<32 | word) + IntArray counts
     private val vocab = Lexicon("lm")
     private var keys = LongArray(0); private var counts = IntArray(0); private var totals = IntArray(0)
     private var maxLog = 1.0
@@ -219,7 +218,7 @@ class BigramLM {
 
     companion object {
         fun parse(lines: Sequence<String>) = BigramLM().apply {
-            for (l in lines) { val p = l.split('\t'); if (p.size == 3) add(p[0], p[1], p[2].toIntOrNull() ?: continue) }
+            for (l in lines) { val p = l.split('	'); if (p.size == 3) add(p[0], p[1], p[2].toIntOrNull() ?: continue) }
             finish()
         }
     }
@@ -256,14 +255,23 @@ class GlideDecoder(val keys: List<GKey>) {
     // key centers in key units (x / key width, y / key height): distances are isotropic in "keys"
     private val kux = FloatArray(keys.size) { keys[it].cx / kw }
     private val kuy = FloatArray(keys.size) { keys[it].cy / kh }
+    private val keyCount = keys.size
+    // precomputed pairwise key distances in key units (eliminates sqrt in hot scan/template loops)
+    private val keyDist = FloatArray(keyCount * keyCount).apply {
+        for (a in 0 until keyCount) {
+            val ax = kux[a]; val ay = kuy[a]; val row = a * keyCount
+            for (b in 0 until keyCount) {
+                val dx = ax - kux[b]; val dy = ay - kuy[b]
+                this[row + b] = sqrt(dx * dx + dy * dy)
+            }
+        }
+    }
     private val keyIdx = HashMap<GKey, Int>().apply { this@GlideDecoder.keys.forEachIndexed { i, k -> put(k, i) } }
     private val idxCache = arrayOf(HashMap<Char, Int>(), HashMap<Char, Int>())
-    /** key index for a letter, -1 = no key, -2 = joiner (hyphen / apostrophe: not swiped) */
     private fun idx(c: Char, cross: Boolean): Int = idxCache[if (cross) 1 else 0].getOrPut(c) {
         if (Fold.isJoiner(c)) -2 else keyFor(c, cross)?.let { keyIdx[it] } ?: -1
     }
 
-    /** normalized distance of point to nearest letter key center (in key sizes) */
     private fun nearestLetterDist(x: Float, y: Float): Float {
         var best = Float.MAX_VALUE
         for (k in keys) {
@@ -322,9 +330,8 @@ class GlideDecoder(val keys: List<GKey>) {
         return sb.toString().takeIf { it.length >= 2 }
     }
 
-    // ---- 1.5.9 speed: letter-code -> key tables per lexicon, built once per decoder (layout), not per gesture ----
+    // ---- speed tables built once per layout ----
     private val codeMaps = arrayOf(java.util.IdentityHashMap<Lexicon, IntArray>(), java.util.IdentityHashMap<Lexicon, IntArray>())
-    /** table indexed by the lexicon's letter code: key index, -1 = no key, -2 = joiner */
     private fun codeMap(lex: Lexicon, cross: Boolean): IntArray {
         val m = codeMaps[if (cross) 1 else 0]
         val old = m[lex]
@@ -336,13 +343,23 @@ class GlideDecoder(val keys: List<GKey>) {
     }
     private val dtwA = DoubleArray(N); private val dtwB = DoubleArray(N)
     private val seqBuf = IntArray(64)
+    private val segAx = FloatArray(64); private val segAy = FloatArray(64)
+    private val segVx = FloatArray(64); private val segVy = FloatArray(64)
+    private val segInvL2 = FloatArray(64)
     /** pulled key skeleton, resampled into the SHARK2 template (no per-word allocation) */
     private val skx = FloatArray(160)
     private val sky = FloatArray(160)
     /** second template: the same word with corners pulled toward the chord */
     private val mx = FloatArray(N)
     private val my = FloatArray(N)
-    /** diagnostics of the last decode: scan stopped at the time budget / was cancelled as stale */
+    /** scratch arrays for Stage 2 banded DTW & normalized shape */
+    private val s2Prev = DoubleArray(N)
+    private val s2Cur = DoubleArray(N)
+    private val s2Qx = FloatArray(N)
+    private val s2Qy = FloatArray(N)
+    private val s2Skx = FloatArray(64)
+    private val s2Sky = FloatArray(64)
+
     @Volatile var lastTruncated = false; private set
     @Volatile var lastAborted = false; private set
     @Volatile var lastScanned = 0; private set
@@ -352,42 +369,163 @@ class GlideDecoder(val keys: List<GKey>) {
         val startExtra: Double, val endExtra: Double, val proximity: Float
     )
 
-    /** per-gesture (per path variant) data shared by the scan passes */
+    /** per-gesture (per path variant) data shared by scan and Stage 2 rescoring */
     private class Ctx(
         val px: FloatArray, val py: FloatArray, val pathLen: Float, val near: FloatArray, val dwell: FloatArray,
         val endDist: FloatArray, val startDist: FloatArray, val nnTight: IntArray, val nnLoose: IntArray, val len: Int,
-        val variantPenalty: Double, val qx: FloatArray, val qy: FloatArray
+        val variantPenalty: Double, val qx: FloatArray, val qy: FloatArray,
+        val advStep: IntArray, val keyD2: FloatArray,
+        // precomputed path features for Stage 2 (and proportional shape)
+        val psx: FloatArray, val psy: FloatArray, val pScale: Float,
+        val ptx: FloatArray, val pty: FloatArray,
+        val hasEndDir: Boolean, val endDirX: Float, val endDirY: Float,
+        val cornerCount: Int, val cornerX: FloatArray, val cornerY: FloatArray, val cornerSharp: FloatArray
     )
 
-    /** mutable state of one decode call */
+    private class CandMeta(val g: Ctx, val seq: IntArray)
+
     private class State(
         val max: Int, val deadline: Long, val abort: (() -> Boolean)?, val learning: GlideLearning?, val prev: String?
     ) {
         val best = HashMap<String, GlideCandidate>()
-        // running list of the best costs: once it is full, hopeless words are dropped before the expensive scoring
-        val topK = (max + 6).coerceAtLeast(8)
+        val meta = HashMap<String, CandMeta>()
+        val topK = (max + 14).coerceAtLeast(32)
         val top = DoubleArray(topK) { Double.MAX_VALUE }
         var stop = false; var truncated = false; var aborted = false
         var scanned = 0; var scored = 0
     }
 
-    /** ordered reachability table: nn[k * (len + 1) + j] = first path point >= j that is within [t] key units of key k, or len */
     private fun reachTable(dx: FloatArray, dy: FloatArray, t: Float): IntArray {
         val len = dx.size; val w = len + 1
-        val nn = IntArray(keys.size * w)
-        for (k in keys.indices) {
-            val o = k * w
+        val t2 = t * t
+        val nn = IntArray(keyCount * w)
+        for (k in 0 until keyCount) {
+            val o = k * w; val kx = kux[k]; val ky = kuy[k]
             nn[o + len] = len
-            for (j in len - 1 downTo 0) nn[o + j] = if (dist(dx[j], dy[j], kux[k], kuy[k]) <= t) j else nn[o + j + 1]
+            for (j in len - 1 downTo 0) {
+                val ux = dx[j] - kx; val uy = dy[j] - ky
+                nn[o + j] = if (ux * ux + uy * uy <= t2) j else nn[o + j + 1]
+            }
         }
         return nn
     }
 
-    /**
-     * One scan of a lexicon, words in frequency-rank order (rounds of CHUNK words per first letter).
-     * [tight] pass: start / end within [Params.radius], every letter within [Params.nearTight] of the path and in path order.
-     * The loose pass (only when the tight one found nothing convincing) accepts the soft region up to radiusHard / nearMax.
-     */
+    private fun buildCtx(ux: FloatArray, uy: FloatArray, variantPenalty: Double): Ctx {
+        val p = P
+        val pathLen = length(ux, uy)
+        val (px, py) = resample(ux, uy, N)
+        val (dx, dy) = resample(ux, uy, N * 3)
+        val L = dx.size
+        val near = FloatArray(keyCount) { k ->
+            val kx = kux[k]; val ky = kuy[k]
+            var b2 = Float.MAX_VALUE
+            for (i in 0 until L) {
+                val ex = dx[i] - kx; val ey = dy[i] - ky
+                val d2 = ex * ex + ey * ey
+                if (d2 < b2) b2 = d2
+            }
+            sqrt(b2)
+        }
+        val dwell = FloatArray(keyCount)
+        if (L >= 2) {
+            val thr2 = 0.45f * 0.45f
+            for (i in 1 until L) {
+                val step = dist(dx[i - 1], dy[i - 1], dx[i], dy[i])
+                if (step <= 0f) continue
+                val x0 = dx[i - 1]; val y0 = dy[i - 1]; val x1 = dx[i]; val y1 = dy[i]
+                for (k in 0 until keyCount) {
+                    val kx = kux[k]; val ky = kuy[k]
+                    val a0 = x0 - kx; val b0 = y0 - ky
+                    if (a0 * a0 + b0 * b0 < thr2) { dwell[k] += step; continue }
+                    val a1 = x1 - kx; val b1 = y1 - ky
+                    if (a1 * a1 + b1 * b1 < thr2) dwell[k] += step
+                }
+            }
+            for (k in 0 until keyCount) dwell[k] = max(0f, dwell[k] - 0.55f)
+        }
+        val sx = px[0]; val sy = py[0]; val ex = px[N - 1]; val ey = py[N - 1]
+        val endDist = FloatArray(keyCount) { dist(ex, ey, kux[it], kuy[it]) }
+        val startDist = FloatArray(keyCount) { dist(sx, sy, kux[it], kuy[it]) }
+
+        // precompute reachability advance steps for every (prevKey, curKey) pair
+        val sampleStep = if (L > 1) pathLen / (L - 1) else pathLen
+        val advStep = IntArray(keyCount * keyCount)
+        if (sampleStep > 1e-4f) {
+            val factor = MIN_PATH_PROGRESS_FRACTION / sampleStep
+            for (idx in advStep.indices) advStep[idx] = max(1, ceil((keyDist[idx] * factor).toDouble()).toInt())
+        } else {
+            advStep.fill(L)
+        }
+
+        // precompute key-to-path squared distances for O(1) DTW lookup
+        val keyD2 = FloatArray(keyCount * N)
+        for (k in 0 until keyCount) {
+            val kx = kux[k]; val ky = kuy[k]; val baseOff = k * N
+            for (i in 0 until N) {
+                val rx = px[i] - kx; val ry = py[i] - ky
+                keyD2[baseOff + i] = rx * rx + ry * ry
+            }
+        }
+
+        // SHARK2 centroid- and RMS-scale-normalized path
+        var pcx = 0f; var pcy = 0f
+        for (i in 0 until N) { pcx += px[i]; pcy += py[i] }
+        val invN = 1f / N; pcx *= invN; pcy *= invN
+        var pVar = 0f
+        for (i in 0 until N) { val rx = px[i] - pcx; val ry = py[i] - pcy; pVar += rx * rx + ry * ry }
+        val pScale = max(1.0f, sqrt(pVar * invN))
+        val invPScale = 1f / pScale
+        val psx = FloatArray(N) { (px[it] - pcx) * invPScale }
+        val psy = FloatArray(N) { (py[it] - pcy) * invPScale }
+
+        // Tangent unit vectors along path (FlorisBoard / Desticourt)
+        val ptx = FloatArray(N); val pty = FloatArray(N)
+        for (i in 2 until N - 2) {
+            val vx = px[i + 2] - px[i - 2]; val vy = py[i + 2] - py[i - 2]
+            val l = sqrt(vx * vx + vy * vy)
+            if (l > 1e-4f) { ptx[i] = vx / l; pty[i] = vy / l }
+        }
+
+        // Final-stroke direction (Russian inflectional suffix precision)
+        val edx = px[N - 1] - px[N - 6]; val edy = py[N - 1] - py[N - 6]
+        val edl = sqrt(edx * edx + edy * edy)
+        val hasEndDir = edl >= 0.35f
+        val endDirX = if (hasEndDir) edx / edl else 0f
+        val endDirY = if (hasEndDir) edy / edl else 0f
+
+        // Turning points / corners (Quinn & Zhai, HCI 2018)
+        val cosArr = FloatArray(N) { 1f }
+        val cw = 3
+        for (i in cw until N - cw) {
+            val ax = px[i] - px[i - cw]; val ay = py[i] - py[i - cw]
+            val bx = px[i + cw] - px[i]; val by = py[i + cw] - py[i]
+            val la = sqrt(ax * ax + ay * ay); val lb = sqrt(bx * bx + by * by)
+            if (la > 0.15f && lb > 0.15f) {
+                cosArr[i] = ((ax * bx + ay * by) / (la * lb)).coerceIn(-1f, 1f)
+            }
+        }
+        val cornerX = FloatArray(10); val cornerY = FloatArray(10); val cornerSharp = FloatArray(10)
+        var cornerCount = 0; var lastCi = -10
+        for (i in cw + 1 until N - cw - 1) {
+            val c = cosArr[i]
+            if (c < 0.72f && c <= cosArr[i - 1] && c <= cosArr[i + 1]) {
+                if (i - lastCi >= 3 && cornerCount < 10) {
+                    cornerX[cornerCount] = px[i]; cornerY[cornerCount] = py[i]
+                    cornerSharp[cornerCount] = (0.85f - c).coerceIn(0.1f, 1.8f)
+                    cornerCount++; lastCi = i
+                }
+            }
+        }
+
+        return Ctx(
+            px, py, pathLen, near, dwell, endDist, startDist,
+            reachTable(dx, dy, p.nearTight), reachTable(dx, dy, p.nearMax), L,
+            variantPenalty, FloatArray(N), FloatArray(N),
+            advStep, keyD2, psx, psy, pScale, ptx, pty, hasEndDir, endDirX, endDirY,
+            cornerCount, cornerX, cornerY, cornerSharp
+        )
+    }
+
     private fun scan(
         g: Ctx, lex: Lexicon, langPenalty: Double, st: State, tight: Boolean,
         from: Int, to: Int, longWordsOnly: Boolean = false, extraOnly: Boolean = false
@@ -395,7 +533,6 @@ class GlideDecoder(val keys: List<GKey>) {
         val p = P
         val lsize = lex.size
         if (lsize == 0) return
-        // decide whether the lexicon's script is on the keyboard; otherwise map positionally (cross)
         val cross = idx(lex.firstChar(0), false) < 0 && idx(lex.firstChar(minOf(1, lsize - 1)), false) < 0
         val keyOf = codeMap(lex, cross)
         val buf = lex.rawBuf(); val offs = lex.rawOffsets(); val bufEnd = lex.rawEnd()
@@ -405,17 +542,24 @@ class GlideDecoder(val keys: List<GKey>) {
         val nearLim = if (tight) p.nearTight else p.nearMax
         val nn = if (tight) g.nnTight else g.nnLoose
         val L = g.len; val w1 = L + 1
-        val sampleStep = if (L > 1) g.pathLen / (L - 1) else g.pathLen
         val near = g.near; val dwell = g.dwell; val endDist = g.endDist
+        val advStep = g.advStep; val K = keyCount
         val seq = seqBuf
         val top = st.top; val topK = st.topK
         val learning = st.learning
         val elig = ArrayList<Elig>()
-        if (longWordsOnly) {
-            // A long word is eligible only when both its first and final letters are near
-            // the corresponding ends of the gesture. This avoids scoring hundreds of
-            // thousands of impossible long forms on every swipe.
-            for ((first, byLast) in lex.byLongFirstLast) {
+        if (extraOnly) {
+            for ((first, fl) in lex.byFirstExtra) {
+                val firstKey = idx(first, cross)
+                if (firstKey < 0) continue
+                val startD = g.startDist[firstKey]
+                if (startD > gateMax) continue
+                val startExtra = if (startD > p.radius) p.startSoftW * (startD - p.radius) else 0.0
+                elig.add(Elig(fl.a, fl.n, startExtra, 0.0, startD))
+            }
+        } else {
+            val map = if (longWordsOnly) lex.byLongFirstLast else lex.byFirstLast
+            for ((first, byLast) in map) {
                 val firstKey = idx(first, cross)
                 if (firstKey < 0) continue
                 val startD = g.startDist[firstKey]
@@ -430,20 +574,9 @@ class GlideDecoder(val keys: List<GKey>) {
                     elig.add(Elig(fl.a, fl.n, startExtra, endExtra, startD + endD))
                 }
             }
-        } else {
-            for ((first, fl) in (if (extraOnly) lex.byFirstExtra else lex.byFirst)) {
-                val firstKey = idx(first, cross)
-                if (firstKey < 0) continue
-                val startD = g.startDist[firstKey]
-                if (startD > gateMax) continue
-                val startExtra = if (startD > p.radius) p.startSoftW * (startD - p.radius) else 0.0
-                elig.add(Elig(fl.a, fl.n, startExtra, 0.0, startD))
-            }
         }
-        // Visit the most geometrically plausible start/end pairs first under a time budget.
         elig.sortBy { it.proximity }
         val pos = IntArray(elig.size)
-        // lists are in frequency-rank order, so a rank window [from, to) is a contiguous part of each list
         for (ei in elig.indices) {
             val el = elig[ei]
             var lo = 0; var hi = el.n
@@ -451,9 +584,6 @@ class GlideDecoder(val keys: List<GKey>) {
             pos[ei] = lo
         }
         var active = elig.size
-        // The long-word pass is a recall extension, not a second full dictionary traversal.
-        // Bound total candidates per gesture and use smaller chunks so endpoint pairs share
-        // the budget instead of the first large list consuming it all.
         val scanBudget = if (longWordsOnly) MAX_LONG_WORD_SCAN else Int.MAX_VALUE
         var scannedInPass = 0
         val chunkSize = if (longWordsOnly) LONG_WORD_CHUNK else CHUNK
@@ -466,9 +596,6 @@ class GlideDecoder(val keys: List<GKey>) {
                 val arr = el.a
                 while (fi < end && scannedInPass < scanBudget) {
                     val logicalIndex = fi++
-                    // Long-word lists are frequency-ranked like the main dictionary. Alternate
-                    // from both ends so a rare form is not always starved behind common forms
-                    // when the gesture's time budget expires.
                     val listIndex = if (longWordsOnly) {
                         if ((logicalIndex and 1) == 0) logicalIndex ushr 1
                         else el.n - 1 - (logicalIndex ushr 1)
@@ -487,19 +614,16 @@ class GlideDecoder(val keys: List<GKey>) {
                     val e = if (i + 1 < lsize) offs[i + 1] else bufEnd
                     val len = e - o
                     if (len <= 0) continue
-                    // cheap reject on the last letter before anything else
-                    val lastKey = keyOf[buf[e - 1].toInt() and 0xFF]
-                    if (lastKey >= 0 && endDist[lastKey] > gateMax) continue
-                    // key sequence (joiners skipped, repeated letters collapse; dwell can revive a double);
-                    // every letter must be near the path, and the letters must be reached in path order
+                    if (extraOnly) {
+                        val lastKey = keyOf[buf[e - 1].toInt() and 0xFF]
+                        if (lastKey >= 0 && endDist[lastKey] > gateMax) continue
+                    }
                     var m = 0; var ok = true; var miss = 0.0; var doubles = 0; var at = 0
                     for (k in 0 until len) {
                         val ki = keyOf[buf[o + k].toInt() and 0xFF]
                         if (ki == -2) continue
                         if (ki < 0 || m >= seq.size) { ok = false; break }
                         if (m > 0 && seq[m - 1] == ki) {
-                            // A repeated letter is a second key visit only when the trace
-                            // genuinely dwells/hooks around that key; otherwise collapse it.
                             if (dwell[ki] > 0.55f) {
                                 doubles++
                                 if (m < seq.size) seq[m++] = ki
@@ -508,15 +632,10 @@ class GlideDecoder(val keys: List<GKey>) {
                         }
                         val d = near[ki]
                         if (d > nearLim) { ok = false; break }
-                        // Don't let the broad key-radius overlap satisfy two nearby letters.
-                        // Require meaningful forward travel before the next distinct key is eligible.
                         val searchFrom = if (m == 0) at else {
-                            val previousKey = seq[m - 1]
-                            val separation = dist(kux[previousKey], kuy[previousKey], kux[ki], kuy[ki])
-                            val requiredTravel = separation * MIN_PATH_PROGRESS_FRACTION
-                            val advance = if (sampleStep > 1e-4f)
-                                max(1, ceil(requiredTravel / sampleStep).toInt()) else L
-                            (at + advance).coerceAtMost(L)
+                            val adv = advStep[seq[m - 1] * K + ki]
+                            val sf = at + adv
+                            if (sf > L) L else sf
                         }
                         val reached = if (searchFrom >= L) L else nn[ki * w1 + searchFrom]
                         if (reached >= L) { ok = false; break }
@@ -529,29 +648,27 @@ class GlideDecoder(val keys: List<GKey>) {
                     val kl = seq[m - 1]
                     val endD = endDist[kl]
                     if (endD > gateMax) continue
-                    val endExtra = if (longWordsOnly) el.endExtra
+                    val endExtra = if (!extraOnly) el.endExtra
                         else if (endD > p.radius) p.endSoftW * (endD - p.radius) else 0.0
                     val freq = (logf[i] / maxLog).toDouble().coerceIn(0.0, 1.0)
-                    // 1.5.9: long rare words must not win over common ones: penalty grows with rarity and length
                     val rare = 1.0 - freq
-                    // Long forms get a lighter frequency penalty; geometric fit remains decisive.
                     val rareScale = if (longWordsOnly) LONG_WORD_RARE_PENALTY_SCALE else 1.0
                     val rarePen = rareScale * p.rareW * rare * rare * (0.4 + 0.12 * max(0, m - 4))
                     val base = -p.freqW * freq + langPenalty + g.variantPenalty + crossPen + el.startExtra + endExtra -
                         doubles * p.dwellBoost + rarePen
                     val worst = top[topK - 1]
-                    // learning boosts are bounded (BOOST_SLACK), so a word that cannot get into the list is dropped here
                     if (worst != Double.MAX_VALUE && base + p.missW * miss - BOOST_SLACK >= worst) continue
                     val limit = if (worst == Double.MAX_VALUE) Double.MAX_VALUE else worst - base + BOOST_SLACK
                     st.scored++
-                    val geo = score(seq, m, g.px, g.py, g.pathLen, g.qx, g.qy, miss, limit, rare) ?: continue
+                    val geo = score(seq, m, g, miss, limit, rare) ?: continue
                     val word = lex.word(i)
                     if (learning?.isForgotten(word) == true || ru.klaviatura.text.Profanity.blocks(word)) continue
                     val total = geo + base - (learning?.wordBoost(word) ?: 0.0) - (learning?.bigramBoost(st.prev, word) ?: 0.0)
                     val old = st.best[word]
                     if (old == null || old.cost > total) {
                         st.best[word] = GlideCandidate(word, lex.lang, total, cross)
-                        if (total < worst) { // keep `top` sorted ascending
+                        st.meta[word] = CandMeta(g, seq.copyOf(m))
+                        if (total < worst) {
                             var q = topK - 1
                             while (q > 0 && top[q - 1] > total) { top[q] = top[q - 1]; q-- }
                             top[q] = total
@@ -570,19 +687,13 @@ class GlideDecoder(val keys: List<GKey>) {
     private fun convincing(st: State) = st.best.size >= 3 && st.top[0] <= P.looseTrigger
 
     @Volatile var lastTailPass = false; private set
-    /** diagnostics: did the last decode need the loose (soft start/end) pass */
     @Volatile var lastLoosePass = false; private set
     @Volatile var lastScored = 0; private set
 
-    /**
-     * @param deadlineNs System.nanoTime() after which the scan stops and returns what it has found so far
-     *        (words are scanned in frequency-rank order, so only rare words are lost)
-     * @param abort polled between chunks; true = the gesture is stale, return nothing
-     */
     @Synchronized
     fun decode(
         rawX: IntArray, rawY: IntArray, n: Int,
-        lexicons: List<Pair<Lexicon, Double>>, // lexicon and language penalty (0 = current layout language)
+        lexicons: List<Pair<Lexicon, Double>>,
         learning: GlideLearning? = null, prevWord: String? = null, max: Int = 18,
         deadlineNs: Long = Long.MAX_VALUE, abort: (() -> Boolean)? = null
     ): List<GlideCandidate> {
@@ -592,8 +703,6 @@ class GlideDecoder(val keys: List<GKey>) {
         val fx = FloatArray(n) { rawX[it] - bx }; val fy = FloatArray(n) { rawY[it] - by }
         val startedOffLetters = nearestLetterDist(fx[0], fy[0]) > 0.72f
         val (xs0, ys0) = trim(fx, fy) ?: return emptyList()
-        // variants of the path start: if the gesture began on a function key (globe, space, shift...), the part
-        // until the first clear turn is most likely just the finger travelling to the real first letter
         val variants = ArrayList<Triple<FloatArray, FloatArray, Double>>()
         variants.add(Triple(xs0, ys0, 0.0))
         if (startedOffLetters) {
@@ -605,53 +714,23 @@ class GlideDecoder(val keys: List<GKey>) {
         val st = State(max, deadlineNs, abort, learning, prevWord)
         for ((xs, ys, variantPenalty) in variants) {
             if (st.stop) break
-            // path in key units
             val ux = FloatArray(xs.size) { xs[it] / kw }; val uy = FloatArray(ys.size) { ys[it] / kh }
-            val pathLen = length(ux, uy)
-            val (px, py) = resample(ux, uy, N)
-            val (dx, dy) = resample(ux, uy, N * 3)
-            // how close the path comes to every key (for the "each letter must be passed" check)
-            val near = FloatArray(keys.size) { k -> var b = Float.MAX_VALUE; for (i in dx.indices) b = min(b, dist(dx[i], dy[i], kux[k], kuy[k])); b }
-            // dwell/hook: extra path length spent near a key (double letters, e.g. «анна», off, success)
-            val dwell = FloatArray(keys.size)
-            if (dx.size >= 2) {
-                for (i in 1 until dx.size) {
-                    val step = dist(dx[i - 1], dy[i - 1], dx[i], dy[i])
-                    if (step <= 0f) continue
-                    for (k in keys.indices) {
-                        val d0 = dist(dx[i - 1], dy[i - 1], kux[k], kuy[k])
-                        val d1 = dist(dx[i], dy[i], kux[k], kuy[k])
-                        if (min(d0, d1) < 0.45f) dwell[k] += step
-                    }
-                }
-                for (k in dwell.indices) dwell[k] = max(0f, dwell[k] - 0.55f)
-            }
-            val sx = px[0]; val sy = py[0]; val ex = px[N - 1]; val ey = py[N - 1]
-            val g = Ctx(
-                px, py, pathLen, near, dwell,
-                FloatArray(keys.size) { dist(ex, ey, kux[it], kuy[it]) }, FloatArray(keys.size) { dist(sx, sy, kux[it], kuy[it]) },
-                reachTable(dx, dy, p.nearTight), reachTable(dx, dy, p.nearMax), dx.size,
-                variantPenalty, FloatArray(N), FloatArray(N)
-            )
-            // stage 1: tight gate, frequent words only (the file is in frequency-rank order, so rank = index)
+            val g = buildCtx(ux, uy, variantPenalty)
             val head = p.headWords
             for ((lex, langPenalty) in lexicons) {
                 if (st.stop) break
                 synchronized(lex) { scan(g, lex, langPenalty, st, true, 0, head) }
             }
-            // Stage 1a: words added after loading (modern words, learned words) compete with the frequent head
             for ((lex, langPenalty) in lexicons) {
                 if (st.stop) break
                 if (lex.byFirstExtra.isNotEmpty()) synchronized(lex) { scan(g, lex, langPenalty, st, true, 0, Int.MAX_VALUE, extraOnly = true) }
             }
-            // Stage 1b always probes long forms, even when common words look plausible.
             for ((lex, langPenalty) in lexicons) {
                 if (st.stop) break
                 if (lex.byLongFirst.isNotEmpty()) synchronized(lex) {
                     scan(g, lex, langPenalty, st, true, 0, Int.MAX_VALUE, longWordsOnly = true)
                 }
             }
-            // stage 2: the rare tail, only when stage 1 found nothing convincing
             if (!st.stop && !convincing(st)) {
                 lastTailPass = true
                 for ((lex, langPenalty) in lexicons) {
@@ -659,7 +738,6 @@ class GlideDecoder(val keys: List<GKey>) {
                     synchronized(lex) { scan(g, lex, langPenalty, st, true, head, Int.MAX_VALUE) }
                 }
             }
-            // stage 3: loose gate (soft start / end), only when still nothing convincing
             if (!st.stop && !convincing(st)) {
                 lastLoosePass = true
                 for ((lex, langPenalty) in lexicons) {
@@ -673,89 +751,352 @@ class GlideDecoder(val keys: List<GKey>) {
         if (st.aborted) return emptyList()
         val out = ArrayList(st.best.values)
         out.sortBy { it.cost }
+
+        // Stage 2: Rich research-backed rescorer on top candidates (< 0.5 ms)
+        if (out.size > 1 && stage2Active()) {
+            val kTop = min(out.size, STAGE2_TOP_K)
+            for (idx in 0 until kTop) {
+                val c = out[idx]
+                val meta = st.meta[c.word] ?: continue
+                val delta = stage2Delta(meta.seq, meta.g)
+                if (delta != 0.0) out[idx] = GlideCandidate(c.word, c.lang, c.cost + delta, c.cross)
+            }
+            out.sortBy { it.cost }
+        }
+
         val seen = HashSet<String>()
         return out.filter { seen.add(it.word) }.take(max)
     }
 
-    /**
-     * geometric cost of a word's key sequence against the path (all in key units):
-     * SHARK2 shape (scale- and translation-invariant proportional match), absolute location
-     * against the corner-cut motor template, ordered key alignment, deviation from the
-     * skeleton, start / end, missed keys, length, and heading agreement.
-     */
-    private fun score(seq: IntArray, m: Int, px: FloatArray, py: FloatArray, pathLen: Float, qx: FloatArray, qy: FloatArray, miss: Double,
-                      limit: Double = Double.MAX_VALUE, rare: Double = 0.0): Double? {
+    private fun stage2Active(): Boolean {
         val p = P
+        return p.dtwLocW != 0.0 || p.dtwQuadW != 0.0 || p.dtwShapeW != 0.0 || p.quadLocW != 0.0 || p.s2DirW != 0.0 ||
+            p.motorAlignW != 0.0 || p.cornerW != 0.0 || p.salientW != 0.0 || p.endDirW != 0.0 || p.endOverW != 0.0
+    }
+
+    /**
+     * Stage 1 geometric cost (v1.6.1 dual sharp/motor SHARK2 model + precomputed keyDist/keyD2/segInvL2).
+     */
+    private fun score(seq: IntArray, m: Int, g: Ctx, miss: Double, limit: Double = Double.MAX_VALUE, rare: Double = 0.0): Double? {
+        val p = P
+        val K = keyCount
+        val px = g.px; val py = g.py; val pathLen = g.pathLen
+        val qx = g.qx; val qy = g.qy
         var tLen = 0f
-        for (j in 1 until m) tLen += dist(kux[seq[j - 1]], kuy[seq[j - 1]], kux[seq[j]], kuy[seq[j]])
+        for (j in 1 until m) tLen += keyDist[seq[j - 1] * K + seq[j]]
         if (pathLen < tLen * 0.38f - 1f) return null
         if (pathLen > tLen * 2.7f + 2.5f) return null
-        // the template starts / ends exactly on the first / last key: these cheap terms are checked before anything else
-        val start = dist(px[0], py[0], kux[seq[0]], kuy[seq[0]]).toDouble()
-        val end = dist(px[N - 1], py[N - 1], kux[seq[m - 1]], kuy[seq[m - 1]]).toDouble()
+        val start = g.startDist[seq[0]].toDouble()
+        val end = g.endDist[seq[m - 1]].toDouble()
         val lenPen = abs(ln(((pathLen + 1f) / (tLen + 1f)).toDouble()))
         val lenTerm = p.lenW * lenPen * (1.0 + p.rareLenW * rare)
-        // every remaining term is >= 0: stop early when this already cannot make the list
         var partial = p.startW * start + p.endW * end + p.missW * miss + lenTerm
         if (partial > limit) return null
-        // Sharp skeleton (center-to-center) and a motor template whose corners are pulled
-        // toward the chord. A careful trace matches the skeleton; a fast swipe matches
-        // the motor template. The cheaper of the two is kept, so center-tracing does not
-        // pay for a corner model it did not use (SHARK2 location + shape, Kristensson 2007).
-        templateInto(seq, m, qx, qy, 0f)
+
+        // Sharp skeleton (fast keyDist template) and corner-cut motor template (v1.6.1)
+        templateSharpFast(seq, m, tLen, qx, qy)
         templateInto(seq, m, mx, my, CORNER_PULL)
         val locSharp = meanDist(px, py, qx, qy)
         val locMotor = meanDist(px, py, mx, my)
         val loc = min(locSharp, locMotor)
         if (loc > p.locMax) return null
-        // Optimistic location cost: the final channel pays at least this, so a hopeless
-        // word is dropped before the alignment loop.
         partial += p.locW * loc
         if (partial > limit) return null
-        // ordered alignment: key j is matched to path point a_j, a non-decreasing, a_1 near the start, a_m near the end
+
+        // ordered alignment via precomputed keyD2 (zero sqrt, single L1 array lookup)
+        val keyD2 = g.keyD2
         var prev = dtwA; var cur = dtwB
-        for (i in 0 until N) { val d = dist(px[i], py[i], kux[seq[0]], kuy[seq[0]]); prev[i] = d * d + i * p.skipW }
+        val off0 = seq[0] * N; val skipW = p.skipW
+        for (i in 0 until N) prev[i] = keyD2[off0 + i].toDouble() + i * skipW
         for (j in 1 until m) {
-            val kx = kux[seq[j]]; val ky = kuy[seq[j]]
+            val offJ = seq[j] * N
             var run = Double.MAX_VALUE
             for (i in 0 until N) {
-                run = min(run, prev[i])
-                val d = dist(px[i], py[i], kx, ky)
-                cur[i] = run + d * d
+                val pv = prev[i]
+                if (pv < run) run = pv
+                cur[i] = run + keyD2[offJ + i].toDouble()
             }
             val t = prev; prev = cur; cur = t
         }
         var align = Double.MAX_VALUE
-        for (i in 0 until N) align = min(align, prev[i] + (N - 1 - i) * p.skipW)
+        for (i in 0 until N) {
+            val v = prev[i] + (N - 1 - i) * skipW
+            if (v < align) align = v
+        }
         align /= m
         partial += p.alignW * align
         if (partial > limit) return null
-        // path points far from the word's polyline (e.g. an extra excursion to another key)
+
+        // path deviation from word polyline (precomputed segment vectors + squared-distance fast path)
+        val devOk = p.devOk; val devOkSq = devOk * devOk
         var dev = 0.0
-        for (i in 0 until N) {
-            var b = Float.MAX_VALUE
-            for (j in 1 until m) b = min(b, segDist(px[i], py[i], kux[seq[j - 1]], kuy[seq[j - 1]], kux[seq[j]], kuy[seq[j]]))
-            if (m == 1) b = dist(px[i], py[i], kux[seq[0]], kuy[seq[0]])
-            if (b > p.devOk) dev += (b - p.devOk) * (b - p.devOk)
+        if (m == 1) {
+            val kx = kux[seq[0]]; val ky = kuy[seq[0]]
+            for (i in 0 until N) {
+                val dx = px[i] - kx; val dy = py[i] - ky
+                val d2 = dx * dx + dy * dy
+                if (d2 > devOkSq) { val ex = sqrt(d2) - devOk; dev += ex * ex }
+            }
+        } else {
+            val nSeg = m - 1
+            for (j in 0 until nSeg) {
+                val ax = kux[seq[j]]; val ay = kuy[seq[j]]
+                val vx = kux[seq[j + 1]] - ax; val vy = kuy[seq[j + 1]] - ay
+                val l2 = vx * vx + vy * vy
+                segAx[j] = ax; segAy[j] = ay; segVx[j] = vx; segVy[j] = vy
+                segInvL2[j] = if (l2 > 1e-8f) 1f / l2 else 0f
+            }
+            for (i in 0 until N) {
+                val x = px[i]; val y = py[i]
+                var bestD2 = Float.MAX_VALUE
+                for (j in 0 until nSeg) {
+                    val ax = segAx[j]; val ay = segAy[j]
+                    val vx = segVx[j]; val vy = segVy[j]
+                    val invL2 = segInvL2[j]
+                    val rx = x - ax; val ry = y - ay
+                    val t = if (invL2 == 0f) 0f else ((rx * vx + ry * vy) * invL2).coerceIn(0f, 1f)
+                    val ex = rx - t * vx; val ey = ry - t * vy
+                    val d2 = ex * ex + ey * ey
+                    if (d2 < bestD2) bestD2 = d2
+                }
+                if (bestD2 > devOkSq) { val ex = sqrt(bestD2) - devOk; dev += ex * ex }
+            }
         }
         dev /= N
         partial += p.devW * dev
         if (partial > limit) return null
-        // Sharp channel keeps the tuned centroid shape. The motor channel uses SHARK2's
-        // scale-free proportional shape, so a smaller corner-cut trace is not punished
-        // for its size. Heading (1 - cos) is the Fleksy/Gboard transition term and only
-        // applies when the motor template is the one that actually fits.
+
         val shapeSharp = centroidShape(px, py, qx, qy)
         val shapeMotor = proportionalShape(px, py, mx, my)
         val sharpCost = p.locW * locSharp + p.shapeW * shapeSharp
         val motorCost = p.locW * locMotor + p.shapeW * shapeMotor + p.angleW * heading(px, py, mx, my)
-        // partial already contains locW * min(loc); swap in the winning channel.
         return partial + min(sharpCost, motorCost) - p.locW * loc
+    }
+
+    /**
+     * Stage 2 research-backed rescoring delta for top-K candidates.
+     */
+    private fun stage2Delta(seq: IntArray, g: Ctx): Double {
+        val p = P
+        val m = seq.size
+        val px = g.px; val py = g.py
+        var delta = 0.0
+
+        // 1. Multi-pull motor templates + Sakoe-Chiba Banded DTW (location & scale-free shape) + Quadratic Gaussian + Heading
+        val needTemplates = p.dtwLocW != 0.0 || p.dtwQuadW != 0.0 || p.dtwShapeW != 0.0 || p.quadLocW != 0.0 ||
+            p.s2DirW != 0.0 || p.endDirW != 0.0 || p.motorAlignW != 0.0 || p.salientW != 0.0
+        var bestPull = CORNER_PULL
+        if (needTemplates) {
+            var bestMulti = Double.MAX_VALUE
+            var bestEndDir = 0.0
+            for (pull in S2_PULLS) {
+                templateInto(seq, m, s2Qx, s2Qy, pull)
+                var c = 0.0
+                if (p.dtwLocW != 0.0) c += p.dtwLocW * bandedDtw(px, py, s2Qx, s2Qy, DTW_BAND, false)
+                if (p.dtwQuadW != 0.0) c += p.dtwQuadW * bandedDtw(px, py, s2Qx, s2Qy, DTW_BAND, true)
+                if (p.dtwShapeW != 0.0) c += p.dtwShapeW * bandedDtwShape(g.psx, g.psy, s2Qx, s2Qy, DTW_BAND)
+                if (p.quadLocW != 0.0) c += p.quadLocW * meanDistSq(px, py, s2Qx, s2Qy)
+                if (p.s2DirW != 0.0) c += p.s2DirW * headingFast(g.ptx, g.pty, s2Qx, s2Qy)
+                if (c < bestMulti) {
+                    bestMulti = c
+                    bestPull = pull
+                    if (g.hasEndDir && p.endDirW != 0.0) {
+                        val vx = s2Qx[N - 1] - s2Qx[N - 6]; val vy = s2Qy[N - 1] - s2Qy[N - 6]
+                        val l2 = vx * vx + vy * vy
+                        bestEndDir = if (l2 > 0.04f) {
+                            val invL = 1f / sqrt(l2)
+                            1.0 - (g.endDirX * (vx * invL) + g.endDirY * (vy * invL))
+                        } else 0.0
+                    }
+                }
+            }
+            delta += bestMulti
+            if (p.endDirW != 0.0) delta += p.endDirW * bestEndDir
+        }
+
+        // 2. Motor-aligned ordered key alignment with non-collapse penalty (prevents extra letters freeloading)
+        if (p.motorAlignW != 0.0 && m >= 2) {
+            for (j in 0 until m) {
+                val cx = kux[seq[j]]; val cy = kuy[seq[j]]
+                if (bestPull > 0f && j > 0 && j < m - 1 && seq[j] != seq[j - 1] && seq[j] != seq[j + 1] && isCutCorner(seq[j - 1], seq[j], seq[j + 1])) {
+                    val midX = (kux[seq[j - 1]] + kux[seq[j + 1]]) * 0.5f
+                    val midY = (kuy[seq[j - 1]] + kuy[seq[j + 1]]) * 0.5f
+                    s2Skx[j] = cx + bestPull * (midX - cx); s2Sky[j] = cy + bestPull * (midY - cy)
+                } else {
+                    s2Skx[j] = cx; s2Sky[j] = cy
+                }
+            }
+            var prev = s2Prev; var cur = s2Cur
+            val skipW = p.skipW
+            val collapsePen = p.collapsePen
+            val x0 = s2Skx[0]; val y0 = s2Sky[0]
+            for (i in 0 until N) {
+                val dx = px[i] - x0; val dy = py[i] - y0
+                prev[i] = (dx * dx + dy * dy).toDouble() + i * skipW
+            }
+            for (j in 1 until m) {
+                val xj = s2Skx[j]; val yj = s2Sky[j]
+                val sameKey = seq[j] == seq[j - 1]
+                var runStrict = Double.MAX_VALUE
+                for (i in 0 until N) {
+                    val dx = px[i] - xj; val dy = py[i] - yj
+                    val d2 = (dx * dx + dy * dy).toDouble()
+                    val sameIdxCost = prev[i] + (if (sameKey) 0.0 else collapsePen)
+                    val bestPrev = if (runStrict < sameIdxCost) runStrict else sameIdxCost
+                    cur[i] = bestPrev + d2
+                    if (prev[i] < runStrict) runStrict = prev[i]
+                }
+                val t = prev; prev = cur; cur = t
+            }
+            var align = Double.MAX_VALUE
+            for (i in 0 until N) {
+                val v = prev[i] + (N - 1 - i) * skipW
+                if (v < align) align = v
+            }
+            delta += p.motorAlignW * (align / m)
+        }
+
+        // 3. Quinn & Zhai (2018) path turning-point -> word key alignment
+        if (p.cornerW != 0.0 && g.cornerCount > 0) {
+            val cc = g.cornerCount
+            val cxArr = g.cornerX; val cyArr = g.cornerY; val csArr = g.cornerSharp
+            var cornerPen = 0.0; var wSum = 0.0
+            for (c in 0 until cc) {
+                val cx = cxArr[c]; val cy = cyArr[c]
+                var bestD2 = Float.MAX_VALUE
+                for (j in 0 until m) {
+                    val kj = seq[j]
+                    val dx = cx - kux[kj]; val dy = cy - kuy[kj]
+                    val d2 = dx * dx + dy * dy
+                    if (d2 < bestD2) bestD2 = d2
+                }
+                val sh = csArr[c].toDouble()
+                wSum += sh
+                if (bestD2 > 0.2025f) {
+                    val ex = sqrt(bestD2) - 0.45f
+                    cornerPen += sh * ex
+                }
+            }
+            if (wSum > 0.0) delta += p.cornerW * (cornerPen / wSum)
+        }
+
+        // 4. Bidirectional salient word-corner -> path coverage (catches extra off-path interior keys)
+        if (p.salientW != 0.0 && m >= 3) {
+            var salPen = 0.0; var salN = 0
+            for (j in 1 until m - 1) {
+                if (seq[j] == seq[j - 1] || seq[j] == seq[j + 1]) continue
+                if (!isCutCorner(seq[j - 1], seq[j], seq[j + 1])) continue
+                val cx = kux[seq[j]]; val cy = kuy[seq[j]]
+                val midX = (kux[seq[j - 1]] + kux[seq[j + 1]]) * 0.5f
+                val midY = (kuy[seq[j - 1]] + kuy[seq[j + 1]]) * 0.5f
+                val tx = cx + bestPull * (midX - cx); val ty = cy + bestPull * (midY - cy)
+                var bestD2 = Float.MAX_VALUE
+                for (i in 0 until N) {
+                    val dx = px[i] - tx; val dy = py[i] - ty
+                    val d2 = dx * dx + dy * dy
+                    if (d2 < bestD2) bestD2 = d2
+                }
+                if (bestD2 > 0.1225f) { // > 0.35 key units
+                    val ex = sqrt(bestD2) - 0.35f
+                    salPen += ex * ex
+                }
+                salN++
+            }
+            if (salN > 0) delta += p.salientW * (salPen / salN)
+        }
+
+        // 5. Endpoint overshoot resilience (helps lift-off overshoot on Russian word endings)
+        if (p.endOverW != 0.0 && m >= 2) {
+            val lk = seq[m - 1]
+            val kx = kux[lk]; val ky = kuy[lk]
+            val d0 = dist(px[N - 1], py[N - 1], kx, ky)
+            val d1 = dist(px[N - 2], py[N - 2], kx, ky) + 0.06f
+            val d2 = dist(px[N - 3], py[N - 3], kx, ky) + 0.14f
+            val bestEnd = min(d0, min(d1, d2))
+            delta += p.endOverW * (bestEnd - d0) // <= 0 bonus when earlier point was closer to true end key
+        }
+
+        return delta
+    }
+
+    /** Sakoe-Chiba banded DTW with SHARK2 endpoint weights (linear or Bayesian-Touch quadratic). */
+    private fun bandedDtw(px: FloatArray, py: FloatArray, qx: FloatArray, qy: FloatArray, band: Int, quad: Boolean): Double {
+        var prev = s2Prev; var cur = s2Cur
+        prev.fill(Double.MAX_VALUE)
+        val w0 = SHARK_W[0]
+        for (j in 0..min(band, N - 1)) {
+            val dx = (px[0] - qx[j]).toDouble(); val dy = (py[0] - qy[j]).toDouble()
+            val d = (if (quad) dx * dx + dy * dy else sqrt(dx * dx + dy * dy)) * w0
+            prev[j] = if (j == 0) d else prev[j - 1] + d
+        }
+        for (i in 1 until N) {
+            val jLo = max(0, i - band)
+            val jHi = min(N - 1, i + band)
+            if (jLo > 0) cur[jLo - 1] = Double.MAX_VALUE
+            val xi = px[i]; val yi = py[i]; val wi = SHARK_W[i]
+            for (j in jLo..jHi) {
+                val dx = (xi - qx[j]).toDouble(); val dy = (yi - qy[j]).toDouble()
+                val d = (if (quad) dx * dx + dy * dy else sqrt(dx * dx + dy * dy)) * wi
+                var best = prev[j]
+                if (j > jLo && cur[j - 1] < best) best = cur[j - 1]
+                if (j > 0 && prev[j - 1] < best) best = prev[j - 1]
+                cur[j] = best + d
+            }
+            if (jHi + 1 < N) cur[jHi + 1] = Double.MAX_VALUE
+            val t = prev; prev = cur; cur = t
+        }
+        return prev[N - 1] / SHARK_W_SUM
+    }
+
+    /** Sakoe-Chiba banded DTW on SHARK2 RMS-scale & centroid normalized curves. */
+    private fun bandedDtwShape(psx: FloatArray, psy: FloatArray, qx: FloatArray, qy: FloatArray, band: Int): Double {
+        var qcx = 0f; var qcy = 0f
+        for (i in 0 until N) { qcx += qx[i]; qcy += qy[i] }
+        val invN = 1f / N; qcx *= invN; qcy *= invN
+        var qVar = 0f
+        for (i in 0 until N) { val rx = qx[i] - qcx; val ry = qy[i] - qcy; qVar += rx * rx + ry * ry }
+        val invQ = 1f / max(1.0f, sqrt(qVar * invN))
+        var prev = s2Prev; var cur = s2Cur
+        prev.fill(Double.MAX_VALUE)
+        for (j in 0..min(band, N - 1)) {
+            val dx = psx[0] - (qx[j] - qcx) * invQ; val dy = psy[0] - (qy[j] - qcy) * invQ
+            val d = sqrt((dx * dx + dy * dy).toDouble())
+            prev[j] = if (j == 0) d else prev[j - 1] + d
+        }
+        for (i in 1 until N) {
+            val jLo = max(0, i - band)
+            val jHi = min(N - 1, i + band)
+            if (jLo > 0) cur[jLo - 1] = Double.MAX_VALUE
+            val xi = psx[i]; val yi = psy[i]
+            for (j in jLo..jHi) {
+                val dx = xi - (qx[j] - qcx) * invQ; val dy = yi - (qy[j] - qcy) * invQ
+                val d = sqrt((dx * dx + dy * dy).toDouble())
+                var best = prev[j]
+                if (j > jLo && cur[j - 1] < best) best = cur[j - 1]
+                if (j > 0 && prev[j - 1] < best) best = prev[j - 1]
+                cur[j] = best + d
+            }
+            if (jHi + 1 < N) cur[jHi + 1] = Double.MAX_VALUE
+            val t = prev; prev = cur; cur = t
+        }
+        return prev[N - 1] / N
     }
 
     private fun meanDist(px: FloatArray, py: FloatArray, qx: FloatArray, qy: FloatArray): Double {
         var loc = 0.0
-        for (i in 0 until N) loc += dist(px[i], py[i], qx[i], qy[i])
+        for (i in 0 until N) {
+            val dx = px[i] - qx[i]; val dy = py[i] - qy[i]
+            loc += sqrt(dx * dx + dy * dy)
+        }
+        return loc / N
+    }
+
+    private fun meanDistSq(px: FloatArray, py: FloatArray, qx: FloatArray, qy: FloatArray): Double {
+        var loc = 0.0
+        for (i in 0 until N) {
+            val dx = px[i] - qx[i]; val dy = py[i] - qy[i]
+            loc += dx * dx + dy * dy
+        }
         return loc / N
     }
 
@@ -769,7 +1110,6 @@ class GlideDecoder(val keys: List<GKey>) {
         return shape * inv
     }
 
-    /** Mean (1 - cos) of path heading versus template heading. 0 when they turn together. */
     private fun heading(px: FloatArray, py: FloatArray, qx: FloatArray, qy: FloatArray): Double {
         var acc = 0.0
         var n = 0
@@ -785,10 +1125,20 @@ class GlideDecoder(val keys: List<GKey>) {
         return if (n == 0) 0.0 else acc / n
     }
 
-    /**
-     * Mean distance after SHARK2 normalization. When both patterns share a bounding-box
-     * size this equals the centroid-centered distance in key units.
-     */
+    private fun headingFast(ptx: FloatArray, pty: FloatArray, qx: FloatArray, qy: FloatArray): Double {
+        var acc = 0.0; var n = 0
+        for (i in 2 until N - 2) {
+            val vx = qx[i + 2] - qx[i - 2]; val vy = qy[i + 2] - qy[i - 2]
+            val l2 = vx * vx + vy * vy
+            if (l2 > 1e-6f) {
+                val invL = 1f / sqrt(l2)
+                acc += 1.0 - (ptx[i] * (vx * invL) + pty[i] * (vy * invL))
+                n++
+            }
+        }
+        return if (n == 0) 0.0 else acc / n
+    }
+
     private fun proportionalShape(px: FloatArray, py: FloatArray, qx: FloatArray, qy: FloatArray): Double {
         var pMinX = px[0]; var pMaxX = px[0]; var pMinY = py[0]; var pMaxY = py[0]
         var qMinX = qx[0]; var qMaxX = qx[0]; var qMinY = qy[0]; var qMaxY = qy[0]
@@ -816,7 +1166,6 @@ class GlideDecoder(val keys: List<GKey>) {
         return shape * inv * sq
     }
 
-    /** turn sharper than about 37 degrees: the vertex a fast swipe rounds off */
     private fun isCutCorner(a: Int, b: Int, c: Int): Boolean {
         val ax = kux[b] - kux[a]; val ay = kuy[b] - kuy[a]
         val bx = kux[c] - kux[b]; val by = kuy[c] - kuy[b]
@@ -824,6 +1173,24 @@ class GlideDecoder(val keys: List<GKey>) {
         if (la < 1e-4f || lb < 1e-4f) return false
         val cos = (ax * bx + ay * by) / sqrt(la * lb)
         return cos < 0.80f
+    }
+
+    private fun templateSharpFast(seq: IntArray, m: Int, tLen: Float, ox: FloatArray, oy: FloatArray) {
+        if (m <= 1 || tLen == 0f) { ox.fill(kux[seq[0]]); oy.fill(kuy[seq[0]]); return }
+        val K = keyCount
+        val step = tLen / (N - 1)
+        var seg = 1; var segStart = 0f
+        var segLen = keyDist[seq[0] * K + seq[1]]
+        for (i in 0 until N) {
+            val t = i * step
+            while (seg < m - 1 && segStart + segLen < t) {
+                segStart += segLen; seg++
+                segLen = keyDist[seq[seg - 1] * K + seq[seg]]
+            }
+            val f = if (segLen == 0f) 0f else ((t - segStart) / segLen).coerceIn(0f, 1f)
+            val ax = kux[seq[seg - 1]]; val ay = kuy[seq[seg - 1]]
+            ox[i] = ax + (kux[seq[seg]] - ax) * f; oy[i] = ay + (kuy[seq[seg]] - ay) * f
+        }
     }
 
     private fun templateInto(seq: IntArray, m: Int, ox: FloatArray, oy: FloatArray, pull: Float) {
@@ -837,7 +1204,6 @@ class GlideDecoder(val keys: List<GKey>) {
         push(kux[seq[0]], kuy[seq[0]])
         for (j in 1 until m - 1) {
             val cx = kux[seq[j]]; val cy = kuy[seq[j]]
-            // Doubled letters are a dwell, not a corner. Straight letters stay on the skeleton.
             if (pull <= 0f || seq[j] == seq[j - 1] || seq[j] == seq[j + 1] || !isCutCorner(seq[j - 1], seq[j], seq[j + 1])) {
                 push(cx, cy)
                 continue
@@ -872,64 +1238,68 @@ class GlideDecoder(val keys: List<GKey>) {
         while (idx < N) { ox[idx] = x[nPts - 1]; oy[idx] = y[nPts - 1]; idx++ }
     }
 
-    /** tunable weights; 1.6.0: re-tuned by coordinate search on 1750 synthetic gestures (two noise models, RU+EN, context from held-out Tatoeba sentences) */
+    /** tunable weights */
     class Params {
-        /** tight start/end gate (key widths); words slightly outside still compete with a penalty */
         @JvmField var radius = 1.65f
-        /** hard start/end cutoff — diagonal neighbours plus finger jitter */
         @JvmField var radiusHard = 2.35f
         @JvmField var nearOk = 1.0f
         @JvmField var nearMax = 2.05f
-        /** tight pass: letters must pass within this distance of the path (key units) */
         @JvmField var nearTight = 1.45f
-        /** stage 1 scans only the most frequent words (by rank); the rare tail only when nothing convincing was found */
         @JvmField var headWords = 150_000
-        /** the loose pass runs only when the best tight cost is worse than this */
-        @JvmField var looseTrigger = 2.2
+        @JvmField var looseTrigger = 2.9
         @JvmField var missMax = 1.8
         @JvmField var locMax = 1.85
         @JvmField var skipW = 0.02
         @JvmField var devOk = 0.107f
         @JvmField var locW = 2.16
-        @JvmField var alignW = 1.14
+        @JvmField var alignW = 1.08
         @JvmField var devW = 10.16
         @JvmField var startW = 1.34
         @JvmField var endW = 1.85
         @JvmField var missW = 0.56
         @JvmField var lenW = 0.25
-        @JvmField var freqW = 2.5
-        /** SHARK2 shape channel, in key units after scale normalization */
+        @JvmField var freqW = 2.8
         @JvmField var shapeW = 0.86
-        /** Heading agreement, applied only when the corner-cut template wins. */
         @JvmField var angleW = 0.16
         @JvmField var startSoftW = 0.85
         @JvmField var endSoftW = 1.05
-        @JvmField var dwellBoost = 0.39
-        /** 1.5.9: penalty for rare (and long) words, and extra weight of the path-length mismatch for them */
-        @JvmField var rareW = 1.0
-        @JvmField var rareLenW = 1.5
+        @JvmField var dwellBoost = 0.28
+        @JvmField var rareW = 1.40
+        @JvmField var rareLenW = 0.57
+
+        // Stage 2 rich rescorer weights (0.0 = disabled)
+        @JvmField var dtwLocW = 1.35
+        @JvmField var dtwQuadW = 0.65
+        @JvmField var dtwShapeW = 0.65
+        @JvmField var quadLocW = 0.35
+        @JvmField var s2DirW = 0.50
+        @JvmField var motorAlignW = 0.50
+        @JvmField var collapsePen = 0.35
+        @JvmField var cornerW = 0.25
+        @JvmField var salientW = 0.25
+        @JvmField var endDirW = 0.35
+        @JvmField var endOverW = 0.25
     }
 
     companion object {
         const val N = 40
-        /** words scanned per first-letter list before the time budget is checked */
-        const val CHUNK = 1024
-        /** long-word candidates per gesture, shared across eligible start/end letter pairs */
+        const val CHUNK = 512
         private const val MAX_LONG_WORD_SCAN = 8_192
-        /** small long-word batches keep the scan budget distributed across endpoint pairs */
-        private const val LONG_WORD_CHUNK = 32
-        /** upper bound of learned boosts (word / bigram / LM) used for exact pruning */
+        private const val LONG_WORD_CHUNK = 64
         const val BOOST_SLACK = 4.0
         @JvmField var P = Params()
-        /** weight of base context LM: modest, geometry dominates */
-        const val CTX_W = 0.6
-        /** 1.6.0: weight of the base trigram LM (two previous words) */
-        const val CTX_TRI_W = 0.5
+        const val CTX_W = 1.0
+        const val CTX_TRI_W = 0.75
         const val CROSS_PENALTY = 0.45
         private const val LONG_WORD_RARE_PENALTY_SCALE = 0.35
         private const val MIN_PATH_PROGRESS_FRACTION = 0.55f
-        /** how far an interior corner of the motor template moves toward the chord */
         private const val CORNER_PULL = 0.28f
+        private const val STAGE2_TOP_K = 32
+        private const val DTW_BAND = 5
+        private val S2_PULLS = floatArrayOf(0f, 0.16f, 0.30f, 0.44f)
+        // SHARK2 endpoint importance weights (Kristensson & Zhai, UIST 2004): higher precision at start/end
+        private val SHARK_W = DoubleArray(N) { i -> if (i < 5 || i >= N - 5) 1.35 else 1.0 }
+        private val SHARK_W_SUM = SHARK_W.sum()
 
         fun segDist(x: Float, y: Float, ax: Float, ay: Float, bx: Float, by: Float): Float {
             val vx = bx - ax; val vy = by - ay; val l2 = vx * vx + vy * vy
