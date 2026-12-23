@@ -70,10 +70,16 @@ class XLinkTest { // Without the X, SubtypeTests fail with ClassCastException. W
 
     private fun checkLink(link: String) {
         if (link.contains("wiki/"))
-            return checkWikiLink(link)
+            return ru.klaviatura.NetRetry.retrying(link) { checkWikiLink(link) }
+        ru.klaviatura.NetRetry.retrying(link) { checkLinkOnce(link) }
+    }
+
+    private fun checkLinkOnce(link: String) {
         val url = URL(link)
         val connection = url.openConnection() as HttpURLConnection
         connection.requestMethod = "HEAD"
+        if (ru.klaviatura.NetRetry.isTransientHttp(connection.responseCode))
+            throw ru.klaviatura.NetRetry.Transient("HTTP ${connection.responseCode} $link")
         if (connection.responseCode != 200)
             println("error checking $link")
         assertEquals(200, connection.responseCode)
@@ -82,6 +88,8 @@ class XLinkTest { // Without the X, SubtypeTests fail with ClassCastException. W
     private fun checkWikiLink(link: String) {
         val url = URL(link)
         val connection = url.openConnection() as HttpURLConnection
+        if (ru.klaviatura.NetRetry.isTransientHttp(connection.responseCode))
+            throw ru.klaviatura.NetRetry.Transient("HTTP ${connection.responseCode} $link")
         if (connection.responseCode != 200)
             println("error checking $link")
         assertEquals(200, connection.responseCode)
