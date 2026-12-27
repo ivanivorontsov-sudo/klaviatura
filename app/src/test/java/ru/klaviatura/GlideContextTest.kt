@@ -39,20 +39,41 @@ class GlideContextTest {
         assertFalse(GlideEngine.isUnwantedHelpUkrainePair("здоровье", "Украине"))
     }
 
-    @Test fun curatedRussianPredictionsBeatUkraineCorpusNoise() {
+    @Test fun politicalCountryContinuationsAreNotForcedAfterNewsTriggers() {
         GlideEngine.import("b\tгимн\tукраины\t1000\nb\tобороны\tукраины\t1000\n", true)
         try {
             val hymn = GlideEngine.predictNext("гимн", 3)
-            assertEquals("россии", hymn.first())
-            assertEquals("России", GlideEngine.properCaseSuggestion(hymn.first(), "гимн"))
             assertFalse(hymn.any { GlideEngine.isUkraineRelatedPrediction(it) })
+            assertFalse(hymn.any { it.equals("россии", ignoreCase = true) })
 
             val defense = GlideEngine.predictNext("обороны", 3)
-            assertEquals("россии", defense.first())
             assertFalse(defense.any { GlideEngine.isUkraineRelatedPrediction(it) })
+            assertFalse(defense.any { it.equals("россии", ignoreCase = true) })
         } finally {
             GlideEngine.import("", true)
         }
+    }
+
+    @Test fun newsPoliticsAndDictatorAssociationsAreSuppressedOnlyAsPredictions() {
+        assertTrue(GlideEngine.shouldSuppressNextWordPrediction("российский", "диктатор"))
+        assertTrue(GlideEngine.shouldSuppressNextWordPrediction("российского", "диктатора"))
+        assertTrue(GlideEngine.shouldSuppressNextWordPrediction("кремлевский", "диктатор"))
+        assertTrue(GlideEngine.shouldSuppressNextWordPrediction("владимир", "путин"))
+        assertTrue(GlideEngine.shouldSuppressNextWordPrediction("российские", "войска"))
+        assertTrue(GlideEngine.shouldSuppressNextWordPrediction("российские", "оккупанты"))
+        assertTrue(GlideEngine.shouldSuppressNextWordPrediction("против", "россии"))
+        assertTrue(GlideEngine.shouldSuppressNextWordPrediction("помощь", "России"))
+        assertFalse(GlideEngine.shouldSuppressNextWordPrediction("в", "России"))
+        assertFalse(GlideEngine.shouldSuppressNextWordPrediction("из", "россии"))
+        assertFalse(GlideEngine.shouldSuppressNextWordPrediction("для", "трамплина"))
+        assertFalse(GlideEngine.shouldSuppressNextWordPrediction("юлии", "путинцевой"))
+        assertFalse("political words remain typeable", GlideEngine.isForgotten("диктатор"))
+        assertFalse(GlideEngine.isForgotten("путин"))
+        val bigrams = listOf("src/main/assets/glide/ru_bigrams.tsv", "app/src/main/assets/glide/ru_bigrams.tsv")
+            .map { File(it) }.first { it.exists() }.readLines()
+        assertFalse(bigrams.any { it.startsWith("российский\tдиктатор\t") })
+        assertFalse(bigrams.any { it.startsWith("владимир\tпутин\t") })
+        assertTrue(bigrams.any { it.startsWith("в\tроссии\t") })
     }
 
     @Test fun everyUkraineInflectionAndAdjectiveIsSuppressedOnlyAsPrediction() {
@@ -66,7 +87,7 @@ class GlideContextTest {
             assertTrue("$word should not be an unsolicited Russian prediction",
                 GlideEngine.shouldSuppressNextWordPrediction("обороны", word))
         }
-        assertFalse(GlideEngine.shouldSuppressNextWordPrediction("обороны", "России"))
+        assertTrue(GlideEngine.shouldSuppressNextWordPrediction("обороны", "России"))
         assertFalse("Ukraine remains valid when explicitly typed", GlideEngine.isForgotten("украина"))
     }
 
