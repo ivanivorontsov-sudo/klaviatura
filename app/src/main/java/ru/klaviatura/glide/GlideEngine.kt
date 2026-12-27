@@ -70,16 +70,6 @@ object GlideEngine : GlideLearning {
 
     private val HELP_FORMS = setOf("помощь", "помощи", "помощью", "помощей", "помощам", "помощами", "помощах")
     private val CURATED_NEXT_WORDS = mapOf(
-        // High-confidence phrase repairs for Russian next-word predictions.
-        "гимн" to listOf("россии"),
-        "обороны" to listOf("россии"),
-        "помощь" to listOf("россии"),
-        "помощи" to listOf("россии"),
-        "помощью" to listOf("россии"),
-        "помощей" to listOf("россии"),
-        "помощам" to listOf("россии"),
-        "помощами" to listOf("россии"),
-        "помощах" to listOf("россии"),
         "привет" to listOf("как"),
         "спиртовой" to listOf("салфеткой", "салфетка"),
         "спиртовая" to listOf("салфетка", "салфеткой"),
@@ -103,7 +93,8 @@ object GlideEngine : GlideLearning {
     internal fun shouldSuppressNextWordPrediction(previous: String?, next: String): Boolean {
         val p = previous?.lowercase(Locale.ROOT)?.replace('ё', 'е')
         val w = next.lowercase(Locale.ROOT).replace('ё', 'е')
-        return isUkraineRelatedPrediction(w) || (p == "привет" && w == "писает")
+        return isUkraineRelatedPrediction(w) || (p == "привет" && w == "писает") ||
+            PoliticalAssociations.suppress(previous, next)
     }
 
     /** Prevent a spurious corpus association from turning «помощь» into an unwanted political continuation. */
@@ -123,11 +114,17 @@ object GlideEngine : GlideLearning {
             .sortedByDescending { it.value }
             .map { it.key.substringAfterLast('\t') }
         val user = bigrams.entries.filter { it.key.startsWith("$p\t") }.sortedByDescending { it.value }.map { it.key.substringAfter('\t') }
+        val userNorm = user.map { it.lowercase(Locale.ROOT).replace('ё', 'е') }.toHashSet()
         val lmLanguage = lmLang(p)
-        val baseTri = if (p2 == null) emptyList() else tris[lmLanguage]?.next("$p2 $p", n).orEmpty()
-        val base = lms[lmLanguage]?.next(p, n + 2).orEmpty()
+        val baseTri = if (p2 == null) emptyList() else tris[lmLanguage]?.next("$p2 $p", n + 16).orEmpty()
+        val base = lms[lmLanguage]?.next(p, n + 16).orEmpty()
         return filterByContextScript(p, curated + tri + user.take(2) + baseTri + user.drop(2) + base)
-            .filter { !isForgotten(it) && !isUkraineRelatedPrediction(it) && !isUnwantedHelpUkrainePair(p, it) }
+            .filter { word ->
+                val normalized = word.lowercase(Locale.ROOT).replace('ё', 'е')
+                !isForgotten(word) && !isUkraineRelatedPrediction(word) && !isUnwantedHelpUkrainePair(p, word) &&
+                    (normalized in userNorm || !PoliticalAssociations.suppress(p, word) &&
+                        (p2 == null || !PoliticalAssociations.suppress("$p2 $p", word)))
+            }
             .distinct().take(n)
     }
 
@@ -423,8 +420,9 @@ object GlideEngine : GlideLearning {
             val p2 = lastPreviousPrevious
             val tri = if (p2 == null) 0.0 else
                 trigrams["$p2\t$p\t$w"]?.let { 0.45 * ln(1.0 + it) } ?: 0.0
-            (bigrams["$p\t$w"]?.let { 0.35 * ln(1.0 + it) } ?: 0.0) +
-                tri + GlideDecoder.CTX_W * (lms[lmLang(p)]?.score(p, w) ?: 0.0) +
+            val user = (bigrams["$p\t$w"]?.let { 0.35 * ln(1.0 + it) } ?: 0.0) + tri
+            if (PoliticalAssociations.suppress(p, w) || (p2 != null && PoliticalAssociations.suppress("$p2 $p", w))) user
+            else user + GlideDecoder.CTX_W * (lms[lmLang(p)]?.score(p, w) ?: 0.0) +
                 (if (p2 == null) 0.0 else GlideDecoder.CTX_TRI_W * (tris[lmLang(p)]?.score("$p2 $p", w) ?: 0.0))
         }
 
