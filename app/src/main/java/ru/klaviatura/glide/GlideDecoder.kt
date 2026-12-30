@@ -759,14 +759,6 @@ class GlideDecoder(val keys: List<GKey>) {
                 if (st.stop) break
                 if (lex.byFirstExtra.isNotEmpty()) synchronized(lex) { scan(g, lex, langPenalty, st, true, 0, Int.MAX_VALUE, extraOnly = true) }
             }
-            val bestSoFar = st.best.values.minOfOrNull { it.cost } ?: Double.MAX_VALUE
-            if (!st.stop && bestSoFar > RARE_PASS_MIN_BEST_COST) {
-            for ((lex, langPenalty) in lexicons) {
-                    if (st.stop) break
-                    if (lex.byLongFirst.isNotEmpty()) synchronized(lex) {
-                        scan(g, lex, langPenalty, st, true, 0, Int.MAX_VALUE, longWordsOnly = true)
-                    }
-                }            }
             if (!st.stop && !convincing(st)) {
                 lastTailPass = true
                 for ((lex, langPenalty) in lexicons) {
@@ -779,6 +771,17 @@ class GlideDecoder(val keys: List<GKey>) {
                 for ((lex, langPenalty) in lexicons) {
                     if (st.stop) break
                     synchronized(lex) { scan(g, lex, langPenalty, st, false, 0, Int.MAX_VALUE) }
+                }
+            }
+            // редкие формы: после хвоста и свободного прохода, чтобы решение о них
+            // принималось так же, как в 1.6.3, и редкий проход не отменял хвостовой
+            val bestSoFar = st.best.values.minOfOrNull { it.cost } ?: Double.MAX_VALUE
+            if (!st.stop && bestSoFar > RARE_PASS_MIN_BEST_COST) {
+                for ((lex, langPenalty) in lexicons) {
+                    if (st.stop) break
+                    if (lex.byLongFirst.isNotEmpty()) synchronized(lex) {
+                        scan(g, lex, langPenalty, st, true, 0, Int.MAX_VALUE, longWordsOnly = true)
+                    }
                 }
             }
         }
