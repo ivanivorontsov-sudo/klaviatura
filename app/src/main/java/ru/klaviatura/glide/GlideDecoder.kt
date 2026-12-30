@@ -39,6 +39,7 @@ class Lexicon(val lang: String) {
     // Separate frequency-independent index for long forms.
     private val longFirstLists = HashMap<Char, IntList>()
     private val longFirstLastLists = HashMap<Char, HashMap<Char, IntList>>()
+    private val longMidLists = HashMap<Char, HashMap<Char, HashMap<Char, HashMap<Char, IntList>>>>()
     var maxLog = 1f
     // 1.4.0: own alphabet per lexicon (1 byte per letter for any script)
     private val b2c = CharArray(256)
@@ -58,6 +59,7 @@ class Lexicon(val lang: String) {
     val byFirstLast: Map<Char, Map<Char, IntList>> get() = firstLastLists
     val byLongFirst: Map<Char, IntList> get() = longFirstLists
     val byLongFirstLast: Map<Char, Map<Char, IntList>> get() = longFirstLastLists
+    val byLongMid: Map<Char, Map<Char, Map<Char, Map<Char, IntList>>>> get() = longMidLists
     /**
      * 1.6.0: words added or boosted after the bulk load (modern words, slang, words the user taught).
      */
@@ -140,6 +142,10 @@ class Lexicon(val lang: String) {
             longFirstLists.getOrPut(word[0]) { IntList() }.add(i)
             longFirstLastLists.getOrPut(word[0]) { HashMap() }
                 .getOrPut(lastLetter) { IntList() }.add(i)
+            longMidLists.getOrPut(word[0]) { HashMap() }
+                .getOrPut(lastLetter) { HashMap() }
+                .getOrPut(word[word.length / 2]) { HashMap() }
+                .getOrPut(word[word.length / 4]) { IntList() }.add(i)
         }
         markExtra(i)
     }
@@ -151,10 +157,11 @@ class Lexicon(val lang: String) {
         longFirstLastLists.values.forEach { byLast ->
             byLast.values.forEach { it.a = it.a.copyOf(it.n) }
         }
+        longMidLists.values.forEach { byLast -> byLast.values.forEach { byMid -> byMid.values.forEach { byQ -> byQ.values.forEach { it.a = it.a.copyOf(it.n) } } } }
     }
 
     companion object {
-        const val LONG_WORD_MIN_LENGTH = 5
+        const val LONG_WORD_MIN_LENGTH = 6
         fun parse(lang: String, lines: Sequence<String>): Lexicon {
             val lex = Lexicon(lang)
             for (line in lines) {
@@ -392,7 +399,6 @@ class GlideDecoder(val keys: List<GKey>) {
         val topK = (max + 14).coerceAtLeast(32)
         val top = DoubleArray(topK) { Double.MAX_VALUE }
         var stop = false; var truncated = false; var aborted = false
-        var passStop = false
         var scanned = 0; var scored = 0
     }
 
@@ -529,8 +535,7 @@ class GlideDecoder(val keys: List<GKey>) {
 
     private fun scan(
         g: Ctx, lex: Lexicon, langPenalty: Double, st: State, tight: Boolean,
-        from: Int, to: Int, longWordsOnly: Boolean = false, extraOnly: Boolean = false,
-        passDeadline: Long = Long.MAX_VALUE
+        from: Int, to: Int, longWordsOnly: Boolean = false, extraOnly: Boolean = false
     ) {
         val p = P
         val lsize = lex.size
@@ -560,7 +565,32 @@ class GlideDecoder(val keys: List<GKey>) {
                 elig.add(Elig(fl.a, fl.n, startExtra, 0.0, startD))
             }
         } else {
-            val map = if (longWordsOnly) lex.byLongFirstLast else lex.byFirstLast
+            if (longWordsOnly) {
+                for ((first, byLast) in lex.byLongMid) {
+                    val firstKey = idx(first, cross)
+                    if (firstKey < 0) continue
+                    val startD = g.startDist[firstKey]
+                    if (startD > gateMax) continue
+                    val startExtra = if (startD > p.radius) p.startSoftW * (startD - p.radius) else 0.0
+                    for ((last, byMid) in byLast) {
+                        val lastKey = idx(last, cross)
+                        if (lastKey < 0) continue
+                        val endD = endDist[lastKey]
+                        if (endD > gateMax) continue
+                        val endExtra = if (endD > p.radius) p.endSoftW * (endD - p.radius) else 0.0
+                        for ((mid, byQ) in byMid) {
+                            val midKey = idx(mid, cross)
+                            if (midKey >= 0 && near[midKey] > MID_NEAR) continue
+                            for ((q, fl) in byQ) {
+                                val qKey = idx(q, cross)
+                                if (qKey >= 0 && near[qKey] > MID_NEAR) continue
+                                elig.add(Elig(fl.a, fl.n, startExtra, endExtra, startD + endD))
+                            }
+                        }
+                    }
+                }
+            } else {
+            val map = lex.byFirstLast
             for ((first, byLast) in map) {
                 val firstKey = idx(first, cross)
                 if (firstKey < 0) continue
@@ -576,6 +606,7 @@ class GlideDecoder(val keys: List<GKey>) {
                     elig.add(Elig(fl.a, fl.n, startExtra, endExtra, startD + endD))
                 }
             }
+            }
         }
         elig.sortBy { it.proximity }
         val pos = IntArray(elig.size)
@@ -589,23 +620,22 @@ class GlideDecoder(val keys: List<GKey>) {
         val scanBudget = if (longWordsOnly) MAX_LONG_WORD_SCAN else Int.MAX_VALUE
         var scannedInPass = 0
         val chunkSize = if (longWordsOnly) LONG_WORD_CHUNK else CHUNK
-        st.passStop = false
-        while (active > 0 && !st.stop && !st.passStop && scannedInPass < scanBudget) {
+        while (active > 0 && !st.stop && scannedInPass < scanBudget) {
             active = 0
             for (ei in elig.indices) {
-                if (st.passStop) break
                 val el = elig[ei]; var fi = pos[ei]
                 if (fi >= el.n) continue
                 val end = min(el.n, fi + chunkSize)
                 val arr = el.a
                 while (fi < end && scannedInPass < scanBudget) {
                     val logicalIndex = fi++
-                    // 1.6.4: rare forms sit at the end of the frequency-ordered lists; visit them first
-                    val listIndex = if (longWordsOnly) el.n - 1 - logicalIndex else logicalIndex
+                    val listIndex = if (longWordsOnly) {
+                        if ((logicalIndex and 1) == 0) logicalIndex ushr 1
+                        else el.n - 1 - (logicalIndex ushr 1)
+                    } else logicalIndex
                     if (listIndex !in 0 until el.n) { fi = el.n; break }
                     val i = arr[listIndex]
-                    // 1.6.4: forms inside the head are already scanned by the head pass
-                    if (longWordsOnly && i < p.headWords && lex.lang != "ru_priority") continue
+                    if (longWordsOnly && i < SKIP_HEAD) continue
                     if (i >= to) {
                         if (longWordsOnly) continue
                         fi = el.n
@@ -682,7 +712,6 @@ class GlideDecoder(val keys: List<GKey>) {
                 pos[ei] = fi
                 if (fi < el.n) active++
                 if (scannedInPass >= scanBudget) break
-                if (longWordsOnly && System.nanoTime() > passDeadline) { longPassCapped = true; st.passStop = true; break }
                 if (System.nanoTime() > st.deadline) { st.truncated = true; st.stop = true; break }
                 if (st.abort != null && st.abort.invoke()) { st.aborted = true; st.stop = true; break }
             }
@@ -692,7 +721,6 @@ class GlideDecoder(val keys: List<GKey>) {
     private fun convincing(st: State) = st.best.size >= 3 && st.top[0] <= P.looseTrigger
 
     @Volatile var lastTailPass = false; private set
-    @Volatile var longPassCapped = false; private set
     @Volatile var lastLoosePass = false; private set
     @Volatile var lastScored = 0; private set
 
@@ -731,6 +759,14 @@ class GlideDecoder(val keys: List<GKey>) {
                 if (st.stop) break
                 if (lex.byFirstExtra.isNotEmpty()) synchronized(lex) { scan(g, lex, langPenalty, st, true, 0, Int.MAX_VALUE, extraOnly = true) }
             }
+            val bestSoFar = st.best.values.minOfOrNull { it.cost } ?: Double.MAX_VALUE
+            if (!st.stop && bestSoFar > RARE_PASS_MIN_BEST_COST) {
+            for ((lex, langPenalty) in lexicons) {
+                    if (st.stop) break
+                    if (lex.byLongFirst.isNotEmpty()) synchronized(lex) {
+                        scan(g, lex, langPenalty, st, true, 0, Int.MAX_VALUE, longWordsOnly = true)
+                    }
+                }            }
             if (!st.stop && !convincing(st)) {
                 lastTailPass = true
                 for ((lex, langPenalty) in lexicons) {
@@ -743,18 +779,6 @@ class GlideDecoder(val keys: List<GKey>) {
                 for ((lex, langPenalty) in lexicons) {
                     if (st.stop) break
                     synchronized(lex) { scan(g, lex, langPenalty, st, false, 0, Int.MAX_VALUE) }
-                }
-            }
-            // 1.6.4: rare word forms (length >= 5) outside the head, even when the head already looks convincing.
-            // Own time cap so the extra search cannot stretch a decode past the gesture budget.
-            if (!st.stop) {
-                val cap = System.nanoTime() + LONG_PASS_CAP_NS
-                val passDeadline = if (st.deadline == Long.MAX_VALUE) cap else minOf(cap, st.deadline + LONG_PASS_EXTRA_NS)
-                for ((lex, langPenalty) in lexicons) {
-                    if (st.stop) break
-                    if (lex.byLongFirst.isNotEmpty()) synchronized(lex) {
-                        scan(g, lex, langPenalty, st, true, 0, Int.MAX_VALUE, longWordsOnly = true, passDeadline = passDeadline)
-                    }
                 }
             }
         }
@@ -1296,11 +1320,8 @@ class GlideDecoder(val keys: List<GKey>) {
     companion object {
         const val N = 40
         const val CHUNK = 512
-        private const val MAX_LONG_WORD_SCAN = 150_000
-        /** extra search of rare forms stops after this many ns (desktop / no deadline) */
-        private const val LONG_PASS_CAP_NS = 20_000_000L
-        /** on device the gesture deadline may be extended by at most this much for the rare-form pass */
-        private const val LONG_PASS_EXTRA_NS = 0L
+        private const val MAX_LONG_WORD_SCAN = 4000
+        private const val RARE_PASS_MIN_BEST_COST = 0.4
         private const val LONG_WORD_CHUNK = 64
         const val BOOST_SLACK = 4.0
         @JvmField var P = Params()
@@ -1347,3 +1368,7 @@ class GlideDecoder(val keys: List<GKey>) {
         }
     }
 }
+
+private const val SKIP_HEAD = 150000
+
+private const val MID_NEAR = 2.0f

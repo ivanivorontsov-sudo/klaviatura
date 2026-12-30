@@ -28,8 +28,8 @@ android {
         applicationId = "ru.ivanivorontsov.klaviatura"
         minSdk = 21
         targetSdk = 37
-        versionCode = 55
-        versionName = "1.6.5"
+        versionCode = 56
+        versionName = "1.6.6"
         ndk {
             abiFilters.clear()
             abiFilters.addAll(listOf("arm64-v8a"))
