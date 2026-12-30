@@ -154,7 +154,7 @@ class Lexicon(val lang: String) {
     }
 
     companion object {
-        const val LONG_WORD_MIN_LENGTH = 8
+        const val LONG_WORD_MIN_LENGTH = 5
         fun parse(lang: String, lines: Sequence<String>): Lexicon {
             val lex = Lexicon(lang)
             for (line in lines) {
@@ -392,6 +392,7 @@ class GlideDecoder(val keys: List<GKey>) {
         val topK = (max + 14).coerceAtLeast(32)
         val top = DoubleArray(topK) { Double.MAX_VALUE }
         var stop = false; var truncated = false; var aborted = false
+        var passStop = false
         var scanned = 0; var scored = 0
     }
 
@@ -528,7 +529,8 @@ class GlideDecoder(val keys: List<GKey>) {
 
     private fun scan(
         g: Ctx, lex: Lexicon, langPenalty: Double, st: State, tight: Boolean,
-        from: Int, to: Int, longWordsOnly: Boolean = false, extraOnly: Boolean = false
+        from: Int, to: Int, longWordsOnly: Boolean = false, extraOnly: Boolean = false,
+        passDeadline: Long = Long.MAX_VALUE
     ) {
         val p = P
         val lsize = lex.size
@@ -587,21 +589,23 @@ class GlideDecoder(val keys: List<GKey>) {
         val scanBudget = if (longWordsOnly) MAX_LONG_WORD_SCAN else Int.MAX_VALUE
         var scannedInPass = 0
         val chunkSize = if (longWordsOnly) LONG_WORD_CHUNK else CHUNK
-        while (active > 0 && !st.stop && scannedInPass < scanBudget) {
+        st.passStop = false
+        while (active > 0 && !st.stop && !st.passStop && scannedInPass < scanBudget) {
             active = 0
             for (ei in elig.indices) {
+                if (st.passStop) break
                 val el = elig[ei]; var fi = pos[ei]
                 if (fi >= el.n) continue
                 val end = min(el.n, fi + chunkSize)
                 val arr = el.a
                 while (fi < end && scannedInPass < scanBudget) {
                     val logicalIndex = fi++
-                    val listIndex = if (longWordsOnly) {
-                        if ((logicalIndex and 1) == 0) logicalIndex ushr 1
-                        else el.n - 1 - (logicalIndex ushr 1)
-                    } else logicalIndex
+                    // 1.6.4: rare forms sit at the end of the frequency-ordered lists; visit them first
+                    val listIndex = if (longWordsOnly) el.n - 1 - logicalIndex else logicalIndex
                     if (listIndex !in 0 until el.n) { fi = el.n; break }
                     val i = arr[listIndex]
+                    // 1.6.4: forms inside the head are already scanned by the head pass
+                    if (longWordsOnly && i < p.headWords && lex.lang != "ru_priority") continue
                     if (i >= to) {
                         if (longWordsOnly) continue
                         fi = el.n
@@ -678,6 +682,7 @@ class GlideDecoder(val keys: List<GKey>) {
                 pos[ei] = fi
                 if (fi < el.n) active++
                 if (scannedInPass >= scanBudget) break
+                if (longWordsOnly && System.nanoTime() > passDeadline) { longPassCapped = true; st.passStop = true; break }
                 if (System.nanoTime() > st.deadline) { st.truncated = true; st.stop = true; break }
                 if (st.abort != null && st.abort.invoke()) { st.aborted = true; st.stop = true; break }
             }
@@ -687,6 +692,7 @@ class GlideDecoder(val keys: List<GKey>) {
     private fun convincing(st: State) = st.best.size >= 3 && st.top[0] <= P.looseTrigger
 
     @Volatile var lastTailPass = false; private set
+    @Volatile var longPassCapped = false; private set
     @Volatile var lastLoosePass = false; private set
     @Volatile var lastScored = 0; private set
 
@@ -725,12 +731,6 @@ class GlideDecoder(val keys: List<GKey>) {
                 if (st.stop) break
                 if (lex.byFirstExtra.isNotEmpty()) synchronized(lex) { scan(g, lex, langPenalty, st, true, 0, Int.MAX_VALUE, extraOnly = true) }
             }
-            for ((lex, langPenalty) in lexicons) {
-                if (st.stop) break
-                if (lex.byLongFirst.isNotEmpty()) synchronized(lex) {
-                    scan(g, lex, langPenalty, st, true, 0, Int.MAX_VALUE, longWordsOnly = true)
-                }
-            }
             if (!st.stop && !convincing(st)) {
                 lastTailPass = true
                 for ((lex, langPenalty) in lexicons) {
@@ -743,6 +743,18 @@ class GlideDecoder(val keys: List<GKey>) {
                 for ((lex, langPenalty) in lexicons) {
                     if (st.stop) break
                     synchronized(lex) { scan(g, lex, langPenalty, st, false, 0, Int.MAX_VALUE) }
+                }
+            }
+            // 1.6.4: rare word forms (length >= 5) outside the head, even when the head already looks convincing.
+            // Own time cap so the extra search cannot stretch a decode past the gesture budget.
+            if (!st.stop) {
+                val cap = System.nanoTime() + LONG_PASS_CAP_NS
+                val passDeadline = if (st.deadline == Long.MAX_VALUE) cap else minOf(cap, st.deadline + LONG_PASS_EXTRA_NS)
+                for ((lex, langPenalty) in lexicons) {
+                    if (st.stop) break
+                    if (lex.byLongFirst.isNotEmpty()) synchronized(lex) {
+                        scan(g, lex, langPenalty, st, true, 0, Int.MAX_VALUE, longWordsOnly = true, passDeadline = passDeadline)
+                    }
                 }
             }
         }
@@ -1284,7 +1296,11 @@ class GlideDecoder(val keys: List<GKey>) {
     companion object {
         const val N = 40
         const val CHUNK = 512
-        private const val MAX_LONG_WORD_SCAN = 8_192
+        private const val MAX_LONG_WORD_SCAN = 150_000
+        /** extra search of rare forms stops after this many ns (desktop / no deadline) */
+        private const val LONG_PASS_CAP_NS = 35_000_000L
+        /** on device the gesture deadline may be extended by at most this much for the rare-form pass */
+        private const val LONG_PASS_EXTRA_NS = 40_000_000L
         private const val LONG_WORD_CHUNK = 64
         const val BOOST_SLACK = 4.0
         @JvmField var P = Params()
