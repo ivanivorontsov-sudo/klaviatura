@@ -1298,9 +1298,9 @@ class GlideDecoder(val keys: List<GKey>) {
         const val CHUNK = 512
         private const val MAX_LONG_WORD_SCAN = 150_000
         /** extra search of rare forms stops after this many ns (desktop / no deadline) */
-        private const val LONG_PASS_CAP_NS = 35_000_000L
+        private const val LONG_PASS_CAP_NS = 20_000_000L
         /** on device the gesture deadline may be extended by at most this much for the rare-form pass */
-        private const val LONG_PASS_EXTRA_NS = 40_000_000L
+        private const val LONG_PASS_EXTRA_NS = 0L
         private const val LONG_WORD_CHUNK = 64
         const val BOOST_SLACK = 4.0
         @JvmField var P = Params()
